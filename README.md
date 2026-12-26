@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Logo sdwanlite" width="96" height="96">
+  <img src="assets/logo.svg" alt="Logo SDWANLITE" width="96" height="96">
 </p>
 
-<h1 align="center">sdwanlite</h1>
+<h1 align="center">SDWANLITE</h1>
 
 <p align="center">
   <strong>Phiên bản 0.1.0 — lab preview</strong><br>
@@ -21,9 +21,9 @@ hoặc tự đổi dây mạng. Cuộc gọi thoại rè, phần mềm nghiệp 
 khi đường còn lại vẫn đang trống. Cấu hình từng chi nhánh bằng tay thì chậm
 và dễ sai, một cấu hình sai có thể làm cả chi nhánh mất liên lạc.
 
-## sdwanlite giải quyết thế nào
+## SDWANLITE giải quyết thế nào
 
-Mục tiêu vận hành của sdwanlite là nối các chi nhánh thành một mạng riêng
+Mục tiêu vận hành của SDWANLITE là nối các chi nhánh thành một mạng riêng
 mã hoá, đo chất lượng từng đường truyền liên tục và tự chọn đường tốt nhất
 cho từng loại lưu lượng (phần đã chứng minh trong lab và phần chưa chứng
 minh được ghi rõ ở từng mục dưới đây):

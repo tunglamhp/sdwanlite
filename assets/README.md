@@ -1,6 +1,6 @@
-# Logo sdwanlite
+# Logo SDWANLITE
 
-Logo tự vẽ gốc cho sdwanlite, không sao chép thương hiệu nào.
+Logo tự vẽ gốc cho SDWANLITE, không sao chép thương hiệu nào.
 
 **Ý nghĩa:** nút tròn bên trái là một chi nhánh; hai đường cong nối tới hai
 điểm đích bên phải. Đường liền màu ngọc là đường truyền đang được chọn vì
