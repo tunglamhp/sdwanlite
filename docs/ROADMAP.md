@@ -1,7 +1,7 @@
 # Lộ trình
 
 ## Giai đoạn 0 — Nền (2026-12-26)
-- [x] Xoá hẳn cây cũ theo xác nhận của anh Lâm, dựng workspace mới.
+- [x] Xoá hẳn cây cũ theo xác nhận của anh Lâm, dựng workspace mới (kiểm tra thư mục trống, cargo test lab).
 - [x] `sdwan-core`: mô hình đường/SLA/chọn đường + test.
 - [ ] Tài liệu kiến trúc, phân tầng, bảo mật, bài học hãng lớn.
 

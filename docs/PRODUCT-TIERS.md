@@ -1,5 +1,8 @@
 # Phân tầng Free / Commercial
 
+> **Trạng thái:** tài liệu mục tiêu/thiết kế. Tính năng chỉ được coi là đã có khi ROADMAP đánh dấu kèm bằng chứng test/lab; phần còn lại là chưa triển khai.
+
+
 Nguyên tắc: bản Free phải dùng thật được cho doanh nghiệp nhỏ; bản
 Commercial bán khả năng mở rộng, tự động hoá sâu và hỗ trợ — không bán
 lại an toàn cơ bản. Cập nhật bảo mật cho cả hai tầng.

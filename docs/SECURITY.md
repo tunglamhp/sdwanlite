@@ -1,5 +1,8 @@
 # Bảo mật
 
+> **Trạng thái:** tài liệu mục tiêu/thiết kế. Tính năng chỉ được coi là đã có khi ROADMAP đánh dấu kèm bằng chứng test/lab; phần còn lại là chưa triển khai.
+
+
 - Không tự chế mã hoá. Overlay WireGuard; kênh điều khiển TLS với xác thực
   hai chiều; cấu hình và bản cập nhật ký số, chống hạ cấp phiên bản.
 - Danh tính edge: khoá riêng sinh tại thiết bị, không rời thiết bị;
