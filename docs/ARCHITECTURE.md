@@ -30,7 +30,8 @@ Ngày chốt nền: 2026-12-26.
    - Mục tiêu: trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời thường
      trước, kỹ thuật sau. Hiện tại (lab): đăng nhập/phân quyền admin/chỉ
      xem + audit log, chi nhánh/thiết bị thật; đường/ứng dụng là DEMO xem
-     trước. HTTP localhost, chưa có TLS tích hợp.
+     trước. TLS tích hợp chứng chỉ tự sinh + vân tay để so khớp/ghim,
+     cookie Secure mặc định; HTTP rõ chỉ loopback khi chọn rõ.
    - Desktop + điện thoại, sáng/tối, cổng thiết kế tổng hợp v2.
 
 ## Nguyên tắc
