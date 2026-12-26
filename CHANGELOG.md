@@ -24,8 +24,9 @@ Bản xem trước đầu tiên, chạy trong lab, chưa pilot mạng chi nhánh
   danh tính bị chặn. Bằng chứng: `scripts/lab-test.sh`.
 - Cấu hình ký số Ed25519 + tự rollback khi kiểm tra sức khoẻ thất bại,
   chống hạ cấp/phát lại phiên bản cũ. Bằng chứng: `scripts/lab-test.sh`.
-- Console web lab chỉ đọc: trạng thái chi nhánh/đường/ứng dụng, dữ liệu mẫu
-  gắn nhãn DEMO, chưa có site thật ghi rõ, chưa đăng nhập/phân quyền nên chỉ
+- Console web lab chỉ đọc: trạng thái chi nhánh/thiết bị thật; đường/ứng
+  dụng là DEMO xem trước (dữ liệu mẫu tĩnh gắn nhãn DEMO), chưa có site thật
+  ghi rõ, chưa đăng nhập/phân quyền nên chỉ
   dùng lab/localhost. Bằng chứng: test trong `crates/controller`,
   `scripts/lab-test.sh`, ảnh chụp console lưu kèm hồ sơ lab tại
   `docs/screenshots/` trong cây làm việc.

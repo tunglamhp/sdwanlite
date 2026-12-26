@@ -23,8 +23,10 @@ và dễ sai, một cấu hình sai có thể làm cả chi nhánh mất liên l
 
 ## sdwanlite giải quyết thế nào
 
-sdwanlite nối các chi nhánh thành một mạng riêng mã hoá, đo chất lượng từng
-đường truyền liên tục và tự chọn đường tốt nhất cho từng loại lưu lượng:
+Mục tiêu vận hành của sdwanlite là nối các chi nhánh thành một mạng riêng
+mã hoá, đo chất lượng từng đường truyền liên tục và tự chọn đường tốt nhất
+cho từng loại lưu lượng (phần đã chứng minh trong lab và phần chưa chứng
+minh được ghi rõ ở từng mục dưới đây):
 
 - **Thoại** được ưu tiên cao nhất để nghe rõ, không bị lưu lượng thường chen.
 - **Phần mềm nghiệp vụ** đi đường ổn định, ưu tiên thứ hai.
@@ -58,9 +60,10 @@ phần đời thường.
 - **Cấu hình ký số + tự rollback** — cấu hình phát xuống chi nhánh được ký
   số; nếu kiểm tra sức khoẻ sau khi áp thất bại, thiết bị tự quay về bản
   cấu hình trước.
-- **Console chỉ đọc** — trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời
-  thường trước, kỹ thuật sau; dữ liệu mẫu luôn gắn nhãn DEMO, chưa có site
-  thật thì ghi rõ chưa có, không giả lập số liệu trực tiếp.
+- **Console chỉ đọc** — trạng thái chi nhánh/thiết bị thật bằng tiếng đời
+  thường trước, kỹ thuật sau; đường/ứng dụng là DEMO xem trước (dữ liệu mẫu
+  tĩnh, luôn gắn nhãn DEMO), chưa có site thật thì ghi rõ chưa có, không giả
+  lập số liệu trực tiếp.
 
 Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUREMENTS.md).
 
@@ -101,6 +104,9 @@ bash scripts/verify.sh
 kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cuối của
 `verify.sh`). Logo và ý nghĩa của nó: [assets/README.md](assets/README.md).
 
+
+thật**: bản 0.1.0 hiện chỉ là lab preview, chưa pilot mạng chi nhánh thật,
+lộ trình đánh dấu kèm bằng chứng test/lab.
 
 |---|---|---|
 

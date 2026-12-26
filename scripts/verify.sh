@@ -70,11 +70,19 @@ if ! grep -qF "## [$VERSION]" CHANGELOG.md; then
   echo "FAIL: CHANGELOG.md thiếu mục ## [$VERSION]" >&2
   exit 1
 fi
-if ! grep -qF "$VERSION" README.md; then
-  echo "FAIL: README.md không nhắc phiên bản $VERSION" >&2
+# Badge phiên bản ở đầu README phải đúng vị trí và đúng số, không chỉ
+# xuất hiện đâu đó trong file.
+if ! grep -qF "<strong>Phiên bản $VERSION — lab preview</strong>" README.md; then
+  echo "FAIL: README.md thiếu badge <strong>Phiên bản $VERSION — lab preview</strong>" >&2
   exit 1
 fi
-echo "ok: phiên bản $VERSION khớp Cargo.toml, CHANGELOG.md, README.md"
+# Console không ghi cứng phiên bản: badge/footer lấy từ /api/status lúc
+# chạy, nên mọi số dạng x.y.z trong console.html đều là ghi cứng lệch tiềm ẩn.
+if grep -nE '[0-9]+\.[0-9]+\.[0-9]+' crates/controller/src/console.html; then
+  echo "FAIL: console.html ghi cứng số phiên bản; phải lấy từ /api/status" >&2
+  exit 1
+fi
+echo "ok: phiên bản $VERSION khớp Cargo.toml, CHANGELOG.md, badge README.md; console.html không ghi cứng"
 
 echo "== 9/9 lab đầu-cuối"
 bash scripts/lab-test.sh
