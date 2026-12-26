@@ -229,6 +229,116 @@ impl PathSelector {
     }
 }
 
+/// Một edge đã đăng ký với controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeRecord {
+    pub site: String,
+    pub edge: String,
+    /// Khoá công khai WireGuard (base64, 44 ký tự). Khoá riêng không bao
+    /// giờ rời thiết bị và không đi qua controller.
+    pub public_key: String,
+    /// Địa chỉ overlay được cấp, dạng 10.77.x.y.
+    pub overlay_ip: String,
+    /// Endpoint công khai để peer kết nối, nếu biết (host:port).
+    pub endpoint: Option<String>,
+}
+
+/// Kiểm tra định dạng khoá công khai WireGuard: 44 ký tự base64, kết thúc '='.
+pub fn valid_wireguard_public_key(key: &str) -> bool {
+    key.len() == 44
+        && key.ends_with('=')
+        && key[..43]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+}
+
+/// Tên site/edge hợp lệ: chữ thường, số, gạch ngang; không khoảng trắng
+/// để giao thức dòng và tên file cấu hình luôn an toàn.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+/// Cấp địa chỉ overlay tuần tự trong 10.77.0.0/16, bỏ qua .0/.255 mỗi /24.
+#[derive(Debug, Clone)]
+pub struct OverlayAllocator {
+    next: u32,
+}
+
+impl Default for OverlayAllocator {
+    fn default() -> Self {
+        Self { next: 1 }
+    }
+}
+
+impl OverlayAllocator {
+    pub fn allocate(&mut self) -> Option<String> {
+        loop {
+            let n = self.next;
+            if n >= 0xFFFE {
+                return None;
+            }
+            self.next += 1;
+            let third = (n >> 8) & 0xFF;
+            let fourth = n & 0xFF;
+            if fourth == 0 || fourth == 255 {
+                continue;
+            }
+            return Some(format!("10.77.{third}.{fourth}"));
+        }
+    }
+
+    /// Khôi phục bộ đếm từ các địa chỉ đã cấp (sau khi controller khởi động lại).
+    pub fn observe(&mut self, ip: &str) {
+        let parts: Vec<&str> = ip.split('.').collect();
+        if parts.len() == 4 && parts[0] == "10" && parts[1] == "77" {
+            if let (Ok(third), Ok(fourth)) =
+                (parts[2].parse::<u32>(), parts[3].parse::<u32>())
+            {
+                let n = (third << 8) | fourth;
+                if n >= self.next {
+                    self.next = n + 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dựng nội dung cấu hình WireGuard cho một edge từ danh sách peer.
+/// `private_key` do edge tự giữ và truyền vào tại chỗ; hàm này không lưu trữ.
+pub fn render_wireguard_config(
+    me: &EdgeRecord,
+    peers: &[EdgeRecord],
+    private_key: &str,
+    listen_port: u16,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Sinh tu dong boi sdwan-controller — khong sua tay\n");
+    out.push_str("[Interface]\n");
+    out.push_str(&format!("PrivateKey = {private_key}\n"));
+    out.push_str(&format!("Address = {}/16\n", me.overlay_ip));
+    out.push_str(&format!("ListenPort = {listen_port}\n"));
+    for peer in peers {
+        if peer.edge == me.edge && peer.site == me.site {
+            continue;
+        }
+        out.push_str("\n[Peer]\n");
+        out.push_str(&format!("# {} / {}\n", peer.site, peer.edge));
+        out.push_str(&format!("PublicKey = {}\n", peer.public_key));
+        out.push_str(&format!("AllowedIPs = {}/32\n", peer.overlay_ip));
+        if let Some(endpoint) = &peer.endpoint {
+            out.push_str(&format!("Endpoint = {endpoint}\n"));
+        }
+        out.push_str("PersistentKeepalive = 25\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +486,52 @@ mod tests {
             Some("b"),
             "đường chết phải failover ngay, không chờ xác nhận"
         );
+    }
+
+    #[test]
+    fn allocator_skips_network_and_broadcast_and_restores() {
+        let mut alloc = OverlayAllocator::default();
+        assert_eq!(alloc.allocate().as_deref(), Some("10.77.0.1"));
+        assert_eq!(alloc.allocate().as_deref(), Some("10.77.0.2"));
+        alloc.observe("10.77.0.254");
+        assert_eq!(alloc.allocate().as_deref(), Some("10.77.1.1"));
+    }
+
+    #[test]
+    fn key_and_name_validation() {
+        assert!(valid_wireguard_public_key(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ));
+        assert!(!valid_wireguard_public_key("short="));
+        assert!(!valid_wireguard_public_key(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        assert!(valid_name("vinh-niem-01"));
+        assert!(!valid_name("Vinh Niem"));
+        assert!(!valid_name("-bad"));
+        assert!(!valid_name(""));
+    }
+
+    #[test]
+    fn rendered_config_excludes_self_and_includes_peers() {
+        let me = EdgeRecord {
+            site: "hub".into(),
+            edge: "edge-1".into(),
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            overlay_ip: "10.77.0.1".into(),
+            endpoint: None,
+        };
+        let peer = EdgeRecord {
+            site: "branch".into(),
+            edge: "edge-2".into(),
+            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            overlay_ip: "10.77.0.2".into(),
+            endpoint: Some("203.0.113.10:51820".into()),
+        };
+        let cfg = render_wireguard_config(&me, &[me.clone(), peer], "PRIVATE", 51820);
+        assert!(cfg.contains("Address = 10.77.0.1/16"));
+        assert!(cfg.contains("AllowedIPs = 10.77.0.2/32"));
+        assert!(cfg.contains("Endpoint = 203.0.113.10:51820"));
+        assert_eq!(cfg.matches("[Peer]").count(), 1);
     }
 }
