@@ -1,0 +1,25 @@
+# Sổ lệch UI — console lab
+
+Ảnh chụp bằng Chromium headless (Chrome for Testing 159) từ đúng file HTML
+nhúng trong controller, phục vụ kèm `/api/status` trống (chưa có site thật)
+để kiểm trạng thái trống thật. Endpoint thật của controller được kiểm riêng
+trong `scripts/lab-test.sh`. Ảnh lưu trong cây làm việc tại `docs/screenshots/` (4 ảnh, tổng khoảng
+255 KB sau khi nén bảng màu): desktop 1280px + điện thoại 390px, sáng + tối.
+Ảnh PNG không đẩy lên GitHub trong vòng này vì đường đẩy hiện tại chỉ nhận
+file văn bản UTF-8; ảnh vẫn là bằng chứng kèm hồ sơ lab.
+
+| # | Điểm kiểm | Kết quả | Đã sửa |
+|---|---|---|---|
+| 1 | Lưới thẳng hàng desktop 1280px: header, cảnh báo, thẻ DEMO, bảng cùng mép trái/phải | Đạt, 3 thẻ DEMO bằng chiều cao, mép thẳng | — |
+| 2 | Điện thoại 390px: không tràn ngang, thẻ xếp một cột, nút bấm chia đều | Đạt | — |
+| 3 | Bảng ứng dụng trên điện thoại: cột số chật, tiêu đề cột xuống dòng | Chấp nhận được sau sửa | Giảm padding ô 12px → 8px, chữ bảng 15px ở màn nhỏ |
+| 4 | Mục tiêu chạm ≥ 44px | Nút "Sáng / Tối" và "Tải lại trạng thái" cao tối thiểu 44px | — |
+| 5 | Tương phản WCAG AA (tính từ mã màu) | Sáng: chữ chính 16,46; chữ phụ 7,37; nút chính 6,67; nhãn tốt 5,68; cảnh báo 8,74; DEMO 8,58. Tối: chữ chính 14,85; chữ phụ 9,71; nhãn tốt 7,34; cảnh báo 10,07; DEMO 9,20 | Nút chính chế độ tối ban đầu 4,24 (dưới AA 4,5) → đậm màu nền, đạt 4,68 |
+| 6 | Một hành động chính mỗi màn | Chỉ một nút chính "Tải lại trạng thái"; nút sáng/tối là phụ | — |
+| 7 | Số đo dùng chữ tabular | Cột độ trễ/mất gói căn phải, `tabular-nums` | — |
+| 8 | Sáng/tối theo hệ thống + nút chuyển | `prefers-color-scheme` mặc định, nút chuyển ghi đè, logo đổi bản sáng/tối | — |
+| 9 | DEMO tách rõ, dữ liệu thật trống ghi rõ | Nhãn DEMO ở tiêu đề mục, từng thẻ và bảng; mục thật ghi "Chưa có site thật nào", không giả lập trực tiếp | — |
+| 10 | Logo ở 16/32/128px | Favicon rõ ở 16px nhờ nền đậm; logo rõ ở 32/128px cả sáng/tối | Đường dự phòng chấm thưa trông rời nút đích → đổi nét đứt rõ hơn |
+
+Chưa kiểm: trình duyệt trên điện thoại thật, trình đọc màn hình thật, máy
+người dùng cuối. Ảnh Chromium headless không thay các kiểm tra đó.

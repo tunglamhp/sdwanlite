@@ -137,4 +137,37 @@ fi
 test ! -e "$STATE/pending.bundle"
 cp "$TMP/current.bak" "$STATE/current.bundle"
 cp "$TMP/highest2.bak" "$STATE/highest.version"
+
+# --- Console lab chỉ đọc ---
+./target/debug/sdwan-controller console "$STORE" 127.0.0.1:51823 >"$TMP/console.log" 2>&1 &
+CONSOLE_PID=$!
+sleep 1
+python3 - <<'PYEOF'
+import urllib.request, urllib.error, json, sys
+def get(path):
+    with urllib.request.urlopen("http://127.0.0.1:51823" + path, timeout=5) as r:
+        return r.status, r.read().decode("utf-8")
+status, html = get("/")
+assert status == 200 and "DEMO" in html and "Chưa có đăng nhập" in html, "console HTML thiếu nhãn/cảnh báo"
+status, body = get("/api/status")
+data = json.loads(body)
+sites = {e["site"] for e in data["edges"]}
+assert {"hub", "branch-a"} <= sites, f"api/status thiếu site đã đăng ký: {sites}"
+assert "AAAAAAAA" not in body, "api/status lộ khoá công khai"
+# Chỉ đọc: POST phải bị từ chối 405.
+req = urllib.request.Request("http://127.0.0.1:51823/api/status", data=b"x", method="POST")
+try:
+    urllib.request.urlopen(req, timeout=5)
+    sys.exit("FAIL: console nhận POST")
+except urllib.error.HTTPError as e:
+    assert e.code == 405, f"POST trả {e.code}, chờ 405"
+# Đường lạ 404.
+try:
+    get("/khong-co")
+    sys.exit("FAIL: console trả 200 cho đường lạ")
+except urllib.error.HTTPError as e:
+    assert e.code == 404, f"đường lạ trả {e.code}, chờ 404"
+print("console lab ok")
+PYEOF
+kill $CONSOLE_PID; wait $CONSOLE_PID 2>/dev/null || true
 echo "LAB PASS"
