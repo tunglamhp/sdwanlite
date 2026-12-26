@@ -5,15 +5,21 @@
 //! - `sdwan-edge probe <addr> [count]` — gửi gói đo, in latency/jitter/loss.
 //! - `sdwan-edge simulate` — mô phỏng hai đường, một đường chết giữa chừng,
 //!   in quyết định chọn đường của sdwan-core theo từng nhịp đo.
+//! - `sdwan-edge qos-script <iface> <mbit>` — in script tc HTB 3 lớp để
+//!   xét duyệt (không tự chạy, không chạm mạng thật).
+//! - `sdwan-edge classify <udp|tcp> <port>` — phân loại ứng dụng 3 lớp.
+//! - `sdwan-edge health <age_s|none> <rx_delta> <tx_delta>` — sức khoẻ
+//!   tunnel; exit 0 khi healthy, khác 0 khi degraded/down.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use sdwan_core::{
-    accepts_version, render_wireguard_config, rotation_statement, valid_signing_public_key_hex,
-    verify_bytes_strict, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector,
-    SignedConfig, SlaProfile, TrustAnchor,
+    accepts_version, classify_app, evaluate_tunnel_health, render_qos_tc_script,
+    render_wireguard_config, rotation_statement, valid_signing_public_key_hex, verify_bytes_strict,
+    AppProtocol, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector, SignedConfig,
+    SlaProfile, TrafficClass, TrustAnchor, TunnelHealth,
 };
 
 /// Trần kích thước gói cấu hình đọc từ file/state (chống cạn bộ nhớ).
@@ -209,8 +215,42 @@ fn main() {
             };
             rollback(state, site, edge, pubkey, wgkey);
         }
+        Some("qos-script") => {
+            // qos-script <iface> <mbit> — chỉ in script, không tự chạy tc.
+            let (Some(iface), Some(mbit)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: qos-script <iface> <mbit>");
+                std::process::exit(2);
+            };
+            if args.len() != 4 {
+                eprintln!("dùng: qos-script <iface> <mbit>");
+                std::process::exit(2);
+            }
+            qos_script(iface, mbit);
+        }
+        Some("classify") => {
+            let (Some(proto), Some(port)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: classify <udp|tcp> <port>");
+                std::process::exit(2);
+            };
+            if args.len() != 4 {
+                eprintln!("dùng: classify <udp|tcp> <port>");
+                std::process::exit(2);
+            }
+            classify(proto, port);
+        }
+        Some("health") => {
+            let (Some(age), Some(rx), Some(tx)) = (args.get(2), args.get(3), args.get(4)) else {
+                eprintln!("dùng: health <age_s|none> <rx_delta> <tx_delta>");
+                std::process::exit(2);
+            };
+            if args.len() != 5 {
+                eprintln!("dùng: health <age_s|none> <rx_delta> <tx_delta>");
+                std::process::exit(2);
+            }
+            health(age, rx, tx);
+        }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
+            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
     }
@@ -1247,4 +1287,170 @@ fn reconcile_highest(dir: &std::path::Path) -> Result<u64, String> {
             .map_err(|e| format!("sửa mốc phiên bản: {e}"))?;
     }
     Ok(effective)
+}
+
+// ---- Phase 4: QoS / phân loại ứng dụng / sức khoẻ tunnel ----------------
+// Ba lệnh thuần tính toán trên sdwan-core: in kết quả dễ hiểu, không tự
+// chạy tc và không chạm mạng thật.
+
+/// Số thập phân chuẩn không dấu: chỉ chữ số, không số 0 dẫn đầu.
+fn parse_strict_u64(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_classify_args(proto: &str, port: &str) -> Option<(AppProtocol, u16)> {
+    let port = u16::try_from(parse_strict_u64(port)?).ok()?;
+    Some((AppProtocol::parse(proto)?, port))
+}
+
+fn parse_health_args(age: &str, rx_delta: &str, tx_delta: &str) -> Option<(Option<u64>, u64, u64)> {
+    let age = if age == "none" {
+        None
+    } else {
+        Some(parse_strict_u64(age)?)
+    };
+    Some((
+        age,
+        parse_strict_u64(rx_delta)?,
+        parse_strict_u64(tx_delta)?,
+    ))
+}
+
+fn qos_script(iface: &str, mbit: &str) {
+    let parsed = parse_strict_u64(mbit).and_then(|v| u32::try_from(v).ok());
+    match parsed.and_then(|total| render_qos_tc_script(iface, total)) {
+        Some(script) => print!("{script}"),
+        None => {
+            eprintln!(
+                "ERR qos-script: tên giao diện phải hợp lệ (tối đa 15 ký tự chữ/số/./_/-) và mbit trong 1..=100000"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn classify(proto: &str, port: &str) {
+    let Some((proto, port)) = parse_classify_args(proto, port) else {
+        eprintln!("ERR classify: giao thức phải là udp hoặc tcp, cổng 0..=65535");
+        std::process::exit(2);
+    };
+    let result = classify_app(proto, port);
+    let label = match result.class {
+        TrafficClass::Realtime => "thời gian thực (thoại/video)",
+        TrafficClass::Business => "nghiệp vụ (ERP/RDP/SMB)",
+        TrafficClass::Bulk => "thường (tải/tổng hợp)",
+    };
+    println!(
+        "{}/{} -> lớp {} — {}, fwmark={}, SLA: latency ≤ {} ms, jitter ≤ {} ms, loss ≤ {:.1}%, băng thông ≥ {} Mbps",
+        proto.name(),
+        port,
+        result.class.name(),
+        label,
+        result.fwmark,
+        result.sla.max_latency_ms,
+        result.sla.max_jitter_ms,
+        result.sla.max_loss_ratio * 100.0,
+        result.sla.min_available_mbps
+    );
+}
+
+fn health(age: &str, rx_delta: &str, tx_delta: &str) {
+    let Some((age, rx_delta, tx_delta)) = parse_health_args(age, rx_delta, tx_delta) else {
+        eprintln!("ERR health: age_s là số giây hoặc none, rx_delta/tx_delta là số byte ≥ 0");
+        std::process::exit(2);
+    };
+    let verdict = evaluate_tunnel_health(age, rx_delta, tx_delta);
+    match (verdict, age) {
+        (TunnelHealth::Down, None) => {
+            println!("down: chưa có handshake nào — tunnel chưa lên")
+        }
+        (TunnelHealth::Down, Some(age)) => {
+            println!("down: handshake đã {age}s (> 180s) — coi như mất tunnel")
+        }
+        (TunnelHealth::Degraded, Some(age)) => println!(
+            "degraded: handshake {age}s trước nhưng rx_delta=0 trong khi tx_delta={tx_delta} — nghi đường một chiều"
+        ),
+        (TunnelHealth::Healthy, Some(age)) => println!(
+            "healthy: handshake {age}s trước, rx_delta={rx_delta}, tx_delta={tx_delta} — tunnel tốt"
+        ),
+        // evaluate_tunnel_health không trả Healthy/Degraded khi age=None.
+        (_, None) => println!("down: chưa có handshake nào — tunnel chưa lên"),
+    }
+    if !verdict.is_healthy() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod phase4_cli_tests {
+    use super::*;
+
+    #[test]
+    fn classify_args_strict() {
+        assert_eq!(
+            parse_classify_args("udp", "5060"),
+            Some((AppProtocol::Udp, 5060))
+        );
+        assert_eq!(
+            parse_classify_args("tcp", "65535"),
+            Some((AppProtocol::Tcp, 65535))
+        );
+        for (proto, port) in [
+            ("UDP", "5060"),
+            ("icmp", "8"),
+            ("udp", "65536"),
+            ("udp", "-1"),
+            ("udp", "+5060"),
+            ("udp", "05060"),
+            ("udp", "abc"),
+            ("udp", ""),
+        ] {
+            assert_eq!(parse_classify_args(proto, port), None, "{proto} {port}");
+        }
+    }
+
+    #[test]
+    fn health_args_strict() {
+        assert_eq!(parse_health_args("none", "0", "0"), Some((None, 0, 0)));
+        assert_eq!(
+            parse_health_args("180", "100", "200"),
+            Some((Some(180), 100, 200))
+        );
+        for (age, rx, tx) in [
+            ("None", "0", "0"),
+            ("-5", "0", "0"),
+            ("05", "0", "0"),
+            ("5", "-1", "0"),
+            ("5", "0", "1.5"),
+            ("", "0", "0"),
+            ("5", "", "0"),
+        ] {
+            assert_eq!(parse_health_args(age, rx, tx), None, "{age} {rx} {tx}");
+        }
+    }
+
+    #[test]
+    fn strict_u64_rejects_noncanonical() {
+        assert_eq!(parse_strict_u64("0"), Some(0));
+        assert_eq!(parse_strict_u64("100000"), Some(100000));
+        for bad in [
+            "",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1e3",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(parse_strict_u64(bad), None, "{bad}");
+        }
+    }
 }

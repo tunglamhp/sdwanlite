@@ -3,6 +3,41 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.4.0] — lab preview (2026-12-26)
+
+Phase 4 mở rộng trong lab cách ly, vẫn là bản lab, chưa pilot mạng thật.
+
+Đã có, kèm bằng chứng:
+
+- Cấu hình WireGuard site-to-site đầy đủ trong core: CIDR IPv4 nghiêm
+  ngặt, LAN AllowedIPs hai phía, MTU, DNS, từ chối LAN chồng nhau hoặc
+  chồng overlay 10.77.0.0/16. Mới ở core + test, chưa tích hợp
+  controller/edge. Bằng chứng: test core.
+- Chính sách ứng dụng 3 lớp realtime/business/bulk theo giao thức/cổng
+  + fwmark, sinh script QoS tc HTB 3 lớp (edge `classify`, `qos-script`),
+  health-check tunnel theo tuổi handshake + counter rx/tx (edge
+  `health`). Bằng chứng: test core/edge.
+- Lab interface thật cách ly `scripts/lab-netns.sh`: 4 network namespace
+  (hub, branch, hai máy LAN), WireGuard kernel cấu hình qua netlink
+  (topology dựng tay theo cùng thông số LAN/MTU 1420/AllowedIPs), NAT
+  masquerade, DNS qua tunnel, đa WAN giả lập failover, QoS áp nguyên
+  văn script `sdwan-edge qos-script wg0 10` + fwmark nft và health gọi
+  thật `sdwan-edge health`. Tổng 6 lần chạy thật trên máy vận hành
+  (đội 3 + QC độc lập 1 ở bộ kiểm cũ PASS 22/22 + vòng sửa QC 1 PASS
+  24/24 + QC vòng 2 độc lập 1 PASS 24/24); lần mới nhất failover hội tụ 165 ms, thoại RTT 400,13 ms →
+  1,19 ms dưới bulk bão hoà. Không chạm mạng thật/router. Số đo chi
+  tiết: docs/LAB-MEASUREMENTS.md mục Phase 4.
+- Vòng sửa QC độc lập Phase 4 (2026-12-26): guard uid_map áp cho mọi
+  subcommand của lab (từ chối root thật, user thường và uid_map
+  "0 0 1"; kiểm âm chạy trực tiếp ngoài unshare trong wrapper), lab
+  dùng script QoS/health thật của sản phẩm thay filter/điều kiện viết
+  tay, `SiteNetwork::validate` chặn LAN loopback/multicast/reserved/
+  0.0.0.0/0 và prefix /31-/32, peer trùng site+edge nhưng khác
+  overlay/khoá/LAN bị từ chối thay vì bỏ qua (test core bổ sung).
+- Dung lượng Phase 4 release+strip: edge 1.508.768 B, controller
+  1.606.336 B. Ngân sách giữ nguyên: edge tối đa 1.560.000 B,
+  controller tối đa 1.665.000 B, verify bước 8 kèm kiểm âm.
+
 ## [0.3.0] — lab preview (2026-12-26)
 
 Phase 2 an toàn, vẫn là bản lab, chưa pilot mạng thật.

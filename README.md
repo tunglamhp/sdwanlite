@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.3.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.4.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.3.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.4.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -43,9 +43,12 @@ phần đời thường.
 - **Viết bằng Rust** — nhanh, nhẹ, an toàn bộ nhớ, phù hợp chạy lâu dài tại
   chi nhánh.
 - **Mạng riêng mã hoá WireGuard** — chi nhánh nối về nhau qua đường hầm mã
-  hoá, địa chỉ trong mạng riêng cấp tự động. Trong lab hiện tại, hệ thống
-  sinh cấu hình WireGuard từ dữ liệu controller; áp lên interface thật của
-  thiết bị chưa được chứng minh.
+  hoá, địa chỉ trong mạng riêng cấp tự động. Cấu hình site-to-site đầy đủ
+  (LAN hai phía trong AllowedIPs, MTU, DNS) hiện mới có ở `sdwan-core`
+  kèm test, chưa tích hợp vào controller/edge để cấp phát; lab cách ly
+  dựng topology bằng netlink viết tay theo cùng thông số đó (LAN, MTU
+  1420, AllowedIPs) chứ không chạy bản dựng cấu hình của sản phẩm. Áp lên
+  interface thật của thiết bị chi nhánh chưa được chứng minh.
 - **Đo đường liên tục** — độ trễ, độ rung (jitter), mất gói được đo và làm
   mượt chống nhiễu trước khi quyết định.
 - **Tự chọn đường, chống dao động** — chuyển ngay khi đường hỏng hoặc vi
@@ -55,8 +58,12 @@ phần đời thường.
   lab hai đường suy hao kiểm soát).
 - **Ưu tiên thoại (QoS)** — trong mô hình lab, thoại giữ độ trễ thấp dưới
   tải nặng; điểm chất lượng thoại ước lượng (MOS) **4,38** có ưu tiên so với
-  1,00 không ưu tiên (3 lần mỗi trường hợp). QoS trên interface thật của
-  thiết bị chưa được chứng minh.
+  1,00 không ưu tiên (3 lần mỗi trường hợp). Ngoài mô hình, lab cách ly
+  (network namespace) đã áp nguyên văn script QoS của sản phẩm
+  (`sdwan-edge qos-script wg0 10`, phân lớp theo fwmark gán bằng nft)
+  lên interface wg0 thật trong namespace: thoại RTT trung bình
+  **400,13 ms → 1,19 ms** dưới bulk bão hoà ở nút cổ chai 10 Mbit/s.
+  QoS trên interface thật của thiết bị chi nhánh vẫn chưa được chứng minh.
 - **Cấu hình ký số + tự rollback** — cấu hình phát xuống chi nhánh được ký
   số; nếu kiểm tra sức khoẻ sau khi áp thất bại, thiết bị tự quay về bản
   cấu hình trước.
@@ -124,15 +131,21 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.3.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.4.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    console TLS tích hợp đăng nhập/phân quyền admin/chỉ xem + audit log,
-   pentest lab nội bộ theo Rules of Engagement.
-2. **Tiếp theo:** Phase 3 dễ dùng đã có trong lab (console tiếng đời
-   thường, trợ năng bàn phím/trình đọc màn hình, đo bước tác vụ — chi
-   tiết ở docs/UI-LEDGER.md); kế tiếp là mở rộng tính năng trong ngân
-   sách dung lượng. Mỗi thay đổi qua cổng kiểm chứng 9 bước
-   (`scripts/verify.sh`) + pentest lab, chạy cả trên CI của repo.
+   console dễ dùng + trợ năng, pentest lab nội bộ theo Rules of
+   Engagement, và overlay/QoS áp lên interface thật trong lab cách ly
+   (network namespace: WireGuard site-to-site LAN hai phía, NAT, DNS qua
+   tunnel, đa WAN giả lập failover, QoS 3 lớp đo thật bằng chính script
+   `sdwan-edge qos-script` + fwmark nft và health-check
+   `sdwan-edge health` của sản phẩm — `scripts/lab-netns.sh`, tổng 6 lần
+   chạy thật trên máy vận hành, lần mới nhất PASS 24/24, số đo ở
+   docs/LAB-MEASUREMENTS.md; topology lab dựng tay theo cùng thông số,
+   bản dựng cấu hình site-to-site ở core chưa tích hợp controller/edge).
+2. **Tiếp theo:** mỗi thay đổi qua cổng kiểm chứng 9 bước
+   (`scripts/verify.sh`) + pentest lab + lab cách ly, chạy cả trên CI
+   của repo; pilot thật vẫn chờ phê duyệt riêng ở mục 3.
 3. **Pilot một chi nhánh thật:** chỉ khi được phê duyệt riêng, có kế
    hoạch rollback, áp overlay lên interface thật được chứng minh và
    kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện
