@@ -3,6 +3,53 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.8.0] — lab preview (2026-12-26)
+
+Đợt sao lưu mã hoá + đo độc lập từ controller, vẫn bản lab, pilot mạng
+thật vẫn BLOCK.
+
+- Sao lưu mã hoá tích hợp: `backup` nay bắt buộc mật khẩu qua
+  `SDWAN_BACKUP_PASSWORD` hoặc stdin khi đặt
+  `SDWAN_BACKUP_PASSWORD_STDIN=1` (không qua argv/log/audit, 12-128 ký
+  tự), gói bản 2 mã hoá AES-256-GCM (ring) toàn bộ gói rõ bản 1, khoá
+  suy bằng Argon2id (m=64 MiB, t=3, p=1; muối 16 byte + nonce 12 byte
+  ngẫu nhiên /dev/urandom mỗi gói, header là AAD). Sai mật khẩu, sửa
+  byte ciphertext/header/tham số KDF, cụt gói đều fail-closed cùng một
+  lỗi chung; trần tham số KDF chống gói sửa biến verify thành cạn
+  CPU/RAM. `verify-backup`/`restore` gói mã hoá cần mật khẩu; gói rõ
+  bản 1 cũ vẫn đọc được kèm cảnh báo chưa mã hoá (đường chuyển: khôi
+  phục rồi sao lưu lại có mật khẩu, xoá gói cũ theo quy trình vận hành
+  viên). File vẫn 0600 không ghi đè, audit ghi nhãn
+  backup-encrypted/backup-plain-legacy không secret. Bằng chứng: test
+  controller (roundtrip/sai mật khẩu/sửa ciphertext-salt-tham số/cụt/
+  hai gói khác nhau/gói cũ), lab-test (env + stdin, không lộ nội dung
+  rõ, vòng hỏng → khôi phục), pentest lab (thiếu/sai mật khẩu, sửa,
+  cụt, quyền rộng, audit không lộ mật khẩu).
+- Đo độc lập từ controller: lệnh mTLS mới `MEASURE <site> <edge>` +
+  `sdwan-edge measure`: controller kiểm vân tay chứng chỉ đã đăng ký,
+  gửi 10 thử thách ECHO nonce ngẫu nhiên 128 bit trên chính kết nối
+  mTLS edge mở, tự bấm giờ RTT/jitter/mất gói (hạn 500 mili-giây mỗi
+  thử thách, trả lời sai seq/nonce bị bỏ qua, giới hạn 1 lần/10 giây
+  mỗi edge, edge chỉ trả lời đúng dạng chuẩn tối đa 20 thử thách,
+  không phản xạ payload tuỳ ý). Mẫu ghi lịch sử đường `control` nhãn
+  nguồn controller-measured, tách khỏi mẫu edge-reported của REPORT
+  (lịch sử/seen thêm trường nguồn, file cũ đọc thành edge tự báo);
+  console SLA thêm cột "Nguồn đo" (Controller tự đo/Edge tự báo) và
+  cảnh báo ghi nguồn số đo. Mất toàn bộ không bịa RTT. Đây là số đo
+  kênh điều khiển controller-edge, chưa phải đo đường dữ liệu
+  overlay/WAN. Bằng chứng: test thống kê đo + tách nguồn SLA,
+  lab-test (đo thật 10/10, giới hạn tần suất, giả mạo bị chặn, SLA qua
+  API tách nguồn), pentest lab (giả mạo/dồn dập/nhãn nguồn).
+- Thu nhỏ bù trong ngân sách cũ (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B, không nới): provider TLS thu hẹp dùng chung
+  (TLS 1.3 + AES-128-GCM + X25519 + xác minh ECDSA P-256; chứng chỉ
+  SDWANLITE đều ECDSA P-256 tự sinh, console cần trình duyệt hiện đại
+  hỗ trợ TLS 1.3/X25519/AES-GCM), bỏ RSA/Ed25519/P-384/ChaCha/AES-256
+  khỏi binary. Số đo máy vận hành ở docs/LAB-MEASUREMENTS.md.
+- Chuẩn bị pentest độc lập/pháp lý dữ liệu cập nhật ở phạm vi riêng tư
+  theo tính năng mới (gói mã hoá, kênh đo); chưa chạy pentest ngoài,
+  chưa kết luận pháp lý cuối.
+
 ## [0.7.0] — lab preview (2026-12-26)
 
 Đợt lịch sử chất lượng đường + sao lưu/khôi phục controller, vẫn bản

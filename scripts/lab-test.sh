@@ -59,12 +59,12 @@ OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP
 test "$OUT" = "OK reported"
 # Lịch sử đo bền, quyền 0600, đủ jitter/đường.
 test "$(stat -c %a "$STORE.history.tsv")" = 600
-grep -qP '^hub\tedge-1\twan-main\t40\t25\t2$' <(cut -f2- "$STORE.history.tsv")
-grep -qP '^hub\tedge-1\twan-backup\t30\t10\t0$' <(cut -f2- "$STORE.history.tsv")
+grep -qP '^hub\tedge-1\twan-main\t40\t25\t2\tedge$' <(cut -f2- "$STORE.history.tsv")
+grep -qP '^hub\tedge-1\twan-backup\t30\t10\t0\tedge$' <(cut -f2- "$STORE.history.tsv")
 OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" branch-a edge-2 "$TMP/br.cert" "$TMP/br.key" 220 5)"
 test "$OUT" = "OK reported"
 test "$(stat -c %a "$STORE.seen.tsv")" = 600
-grep -qP '^branch-a\tedge-2\t[0-9]+\t220\t5$' "$STORE.seen.tsv"
+grep -qP '^branch-a\tedge-2\t[0-9]+\t220\t5\tedge$' "$STORE.seen.tsv"
 # Số đo ngoài trần/dạng lạ bị từ chối ở edge, thoát khác 0.
 if $EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 10001 0 >/dev/null 2>&1; then
   echo "FAIL: report rtt vượt trần vẫn thoát 0" >&2; exit 1
@@ -75,6 +75,17 @@ fi
 # Giả mạo danh tính báo số đo cho hub bị chặn.
 if $EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/fake.cert" "$TMP/fake.key" 10 0 >/dev/null 2>&1; then
   echo "FAIL: giả mạo REPORT không bị chặn" >&2; exit 1
+fi
+# --- Đo độc lập từ controller: ECHO nonce qua mTLS, nhãn nguồn riêng ---
+OUT="$($EDGE measure 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key")"
+echo "$OUT" | grep -q '^OK measured .*samples=10 received=10 source=controller-measured$'
+grep -qP '^hub\tedge-1\tcontrol\t[0-9]+\t[0-9]+\t0\tcontroller$' <(cut -f2- "$STORE.history.tsv")
+grep -qP '^hub\tedge-1\t[0-9]+\t[0-9]+\t0\tcontroller$' "$STORE.seen.tsv"
+# Đo lại ngay bị giới hạn tần suất; giả mạo danh tính đo bị chặn.
+OUT="$($EDGE measure 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" || true)"
+test "$OUT" = "ERR rate-limited"
+if $EDGE measure 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/fake.cert" "$TMP/fake.key" >/dev/null 2>&1; then
+  echo "FAIL: giả mạo MEASURE không bị chặn" >&2; exit 1
 fi
 
 # Khởi động lại controller: sổ bền, mã chờ còn dùng được, enroll đồng thời.
@@ -498,6 +509,10 @@ main = paths[("hub", "wan-main")]
 assert main["samples"] == 1 and main["ok_samples"] == 1, main
 assert main["sla_percent"] == 100.0 and main["avg_jitter_ms"] == 2.5, main
 assert paths[("hub", "wan-backup")]["samples"] == 1, paths
+assert main["source"] == "edge-reported", main
+ctrl = paths[("hub", "control")]
+assert ctrl["source"] == "controller-measured" and ctrl["samples"] == 1, ctrl
+assert ctrl["avg_loss_percent"] == 0.0, ctrl
 bra = paths[("branch-a", "-")]
 assert bra["samples"] == 1 and bra["ok_samples"] == 0 and bra["sla_percent"] == 0.0, bra
 # Mất kết nối: lùi thời điểm liên lạc của branch-b quá 5 phút trong file
@@ -688,38 +703,60 @@ kill $CONSOLE2_PID; wait $CONSOLE2_PID 2>/dev/null || true
 CONSOLE2_PID=""
 
 # --- Sao lưu/khôi phục controller có kiểm chứng ---
-# Sao lưu khi controller đang chạy (khoá sổ), file 0600, không ghi đè.
-$CTRLBIN backup "$STORE" "$TMP/backup.bin" | grep -q '^OK backup '
+# Sao lưu mã hoá khi controller đang chạy (khoá sổ), file 0600, không
+# ghi đè, mật khẩu chỉ qua env, nội dung rõ không lộ trong gói.
+SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN backup "$STORE" "$TMP/backup.bin" | grep -q '^OK backup-encrypted '
 test "$(stat -c %a "$TMP/backup.bin")" = 600
-$CTRLBIN verify-backup "$TMP/backup.bin" | grep -q '^OK backup-valid '
-if $CTRLBIN backup "$STORE" "$TMP/backup.bin" >/dev/null 2>&1; then
+head -1 "$TMP/backup.bin" | grep -q '^SDWANLITE-BACKUP-ENC 2$'
+if grep -qP 'hub\tedge-1' "$TMP/backup.bin"; then
+  echo "FAIL: gói mã hoá còn lộ nội dung rõ" >&2; exit 1
+fi
+SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN verify-backup "$TMP/backup.bin" | grep -q '^OK backup-valid .* backup-encrypted$'
+# Thiếu mật khẩu / sai mật khẩu / mật khẩu qua stdin.
+if $CTRLBIN verify-backup "$TMP/backup.bin" >/dev/null 2>&1; then
+  echo "FAIL: verify gói mã hoá không mật khẩu vẫn được" >&2; exit 1
+fi
+if SDWAN_BACKUP_PASSWORD=LAB-wrong-pass-456 $CTRLBIN verify-backup "$TMP/backup.bin" >/dev/null 2>&1; then
+  echo "FAIL: verify gói mã hoá sai mật khẩu vẫn được" >&2; exit 1
+fi
+printf '%s\n' 'LAB-backup-pass-123' | SDWAN_BACKUP_PASSWORD_STDIN=1 $CTRLBIN verify-backup "$TMP/backup.bin" | grep -q '^OK backup-valid '
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN backup "$STORE" "$TMP/backup.bin" >/dev/null 2>&1; then
   echo "FAIL: backup ghi đè file có sẵn" >&2; exit 1
 fi
-grep -q 'controller_backup' "$STORE.audit.log"
+if $CTRLBIN backup "$STORE" "$TMP/backup-nopw.bin" >/dev/null 2>&1; then
+  echo "FAIL: backup không mật khẩu vẫn tạo gói" >&2; exit 1
+fi
+grep -q 'controller_backup.*backup-encrypted' "$STORE.audit.log"
+if grep -q 'LAB-backup-pass-123' "$STORE.audit.log"; then
+  echo "FAIL: audit lộ mật khẩu sao lưu" >&2; exit 1
+fi
 # Gói bị sửa một byte: verify + restore đều từ chối, sổ không đổi.
 cp "$TMP/backup.bin" "$TMP/backup-tampered.bin"
 python3 - "$TMP/backup-tampered.bin" <<'PYEOF'
 import sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
-pos = data.find(b"hub\t")
-assert pos > 0
-data[pos] = ord("x")
+data[-1] ^= 1
 open(path, "wb").write(bytes(data))
 PYEOF
 chmod 600 "$TMP/backup-tampered.bin"
 REG_SHA_BEFORE="$(sha256sum "$STORE" | awk '{print $1}')"
-if $CTRLBIN verify-backup "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN verify-backup "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
   echo "FAIL: gói bị sửa vẫn verify được" >&2; exit 1
 fi
-if $CTRLBIN restore "$STORE" "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
   echo "FAIL: gói bị sửa vẫn restore được" >&2; exit 1
+fi
+# Gói cụt bị từ chối.
+head -c 200 "$TMP/backup.bin" >"$TMP/backup-trunc.bin"; chmod 600 "$TMP/backup-trunc.bin"
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN verify-backup "$TMP/backup-trunc.bin" >/dev/null 2>&1; then
+  echo "FAIL: gói cụt vẫn verify được" >&2; exit 1
 fi
 test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
 # Gói quyền rộng hơn 0600 bị từ chối khôi phục.
 cp "$TMP/backup.bin" "$TMP/backup-wide.bin"
 chmod 644 "$TMP/backup-wide.bin"
-if $CTRLBIN restore "$STORE" "$TMP/backup-wide.bin" >/dev/null 2>&1; then
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup-wide.bin" >/dev/null 2>&1; then
   echo "FAIL: gói quyền 0644 vẫn restore được" >&2; exit 1
 fi
 # Hỏng thật: dừng controller, phá sổ, xoá tài khoản/lịch sử/khoá ký,
@@ -731,7 +768,7 @@ kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
 echo hong >"$STORE"
 rm "$STORE.auth.tsv" "$STORE.history.tsv" "$STORE.signing.key"
 echo "rac-khong-duoc-con" >>"$STORE.audit.log"
-$CTRLBIN restore "$STORE" "$TMP/backup.bin" | grep -q '^OK restored '
+SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup.bin" | grep -q '^OK restored '
 test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
 test "$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')" = "$AUTH_SHA"
 test "$(sha256sum "$STORE.history.tsv" | awk '{print $1}')" = "$HIST_SHA"

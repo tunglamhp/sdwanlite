@@ -158,6 +158,16 @@ bằng chứng đo được mới sang phase sau.
   nguyên. Gói pentest độc lập/DPIA cập nhật ở phạm vi riêng tư, chưa
   chạy ngoài. Chưa: đo độc lập từ controller, sao lưu mã hoá/khôi phục
   khi tiến trình đang chạy, thiết bị thật, pilot BLOCK.
+- [x] Sao lưu mã hoá + đo độc lập từ controller (0.8.0, lab, test +
+  verify 9/9 + pentest lab): backup bắt buộc mật khẩu env/stdin, gói
+  bản 2 AES-256-GCM + Argon2id m=64 MiB/t=3, AAD header, sai mật
+  khẩu/sửa/cụt fail-closed, gói rõ cũ đọc kèm cảnh báo; MEASURE/ECHO
+  nonce qua mTLS controller tự bấm giờ RTT/jitter/mất gói, giới hạn
+  1 lần/10 giây/edge, lịch sử/console tách nhãn nguồn controller tự
+  đo/edge tự báo; provider TLS thu hẹp AES-128-GCM/X25519/ECDSA P-256
+  thu nhỏ bù, ngân sách cũ giữ nguyên. Chưa: đo đường dữ liệu
+  overlay/WAN độc lập, khôi phục khi tiến trình đang chạy, thiết bị
+  thật, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

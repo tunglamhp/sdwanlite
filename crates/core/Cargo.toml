@@ -8,3 +8,10 @@ license.workspace = true
 # Chỉ ký/xác minh từ byte khoá; không cần feature std của thư viện.
 # zeroize: SigningKey tự xoá khoá riêng khỏi bộ nhớ khi drop.
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+# Provider TLS thu hẹp dùng chung edge/controller (xem tls_provider):
+# TLS 1.3 + AES-128-GCM + X25519 + ECDSA P-256, bỏ RSA/Ed25519/P-384/
+# ChaCha khỏi binary. rustls-webpki/ring đã có sẵn trong cây dependency
+# của rustls nên không thêm package mới vào Cargo.lock.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = { version = "0.17", default-features = false }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring"] }

@@ -314,3 +314,34 @@ Pilot mạng thật vẫn BLOCK.
 - Chưa chứng minh: đo độc lập từ controller (số đo edge tự báo), sao
   lưu mã hoá tích hợp, khôi phục khi tiến trình đang chạy, trình duyệt
   cũ chỉ TLS 1.2, thiết bị thật, pilot mạng thật vẫn BLOCK.
+
+## Sao lưu mã hoá + đo độc lập từ controller (0.8.0, 2026-12-26, máy vận hành)
+
+- Test: 73/73 (controller 34 + core 35 + edge 4), verify 9/9 PASS,
+  lab đầu-cuối PASS (gồm đo thật 10/10, giới hạn tần suất, giả mạo
+  MEASURE bị chặn, SLA API tách nguồn, backup mật khẩu env + stdin,
+  vòng hỏng → khôi phục gói mã hoá → enroll/report/đăng nhập),
+  pentest lab hệ thống 56/56 + console 24/24, lab network namespace
+  PASS 28/28 (failover hội tụ 64 ms, thoại 400,35 → 0,57 ms),
+  cargo audit sạch 0 lỗ hổng/70 dependency.
+- Sao lưu mã hoá: gói bản 2 AES-256-GCM + Argon2id m=64 MiB/t=3/p=1,
+  muối/nonce ngẫu nhiên, header là AAD; sai mật khẩu/sửa byte/cụt gói
+  fail-closed (test + pentest), gói rõ bản 1 cũ đọc kèm cảnh báo.
+  Đo loopback MEASURE: 10/10 thử thách nhận được, mất gói 0%, RTT
+  trung bình làm tròn 0 mili-giây trên loopback (dưới 0,5 mili-giây);
+  đây là kênh điều khiển, không phải đường dữ liệu.
+- Dung lượng release+strip: edge 1.476.584 → 1.385.592 B (ngân sách
+  1.560.000 B), controller 1.655.592 → 1.583.344 B (ngân sách
+  1.665.000 B), ngân sách không nới. Thu nhỏ bù: provider TLS thu hẹp
+  (TLS 1.3 + AES-128-GCM + X25519 + xác minh ECDSA P-256, khoá nạp
+  chỉ ECDSA) bỏ RSA/Ed25519/P-384/ChaCha/AES-256 khỏi binary, bù cả
+  phần tăng của mã hoá sao lưu + đo độc lập. SBOM giữ 70 package
+  (rustls-webpki/ring đã có sẵn trong cây dependency).
+- Console: 8 ảnh Chromium headless desktop viewport 1280px/điện thoại
+  390px sáng/tối, tổng 807.394 byte sau nén bảng màu, không tràn
+  ngang trang (scrollWidth 390 ở điện thoại), mục tiêu chạm <44px: 0;
+  sổ lệch docs/UI-LEDGER.md mục 31-32.
+- Chưa chứng minh: đo độc lập đường dữ liệu overlay/WAN (số đo mới là
+  kênh điều khiển), khôi phục khi tiến trình đang chạy, trình duyệt
+  cũ không TLS 1.3/X25519/AES-GCM, thiết bị thật, pilot mạng thật
+  vẫn BLOCK.
