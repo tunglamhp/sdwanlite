@@ -1,4 +1,4 @@
-//! Đo failover/QoS trong lab cho sdwanlite (chỉ loopback, không mạng thật).
+//! Đo failover/QoS trong lab cho SDWANLITE (chỉ loopback, không mạng thật).
 //!
 //! Hai đường giả lập là proxy UDP userspace có suy hao kiểm soát được
 //! (delay/jitter/loss/băng thông, seed cố định). Luồng thoại giả lập

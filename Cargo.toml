@@ -3,5 +3,6 @@ resolver = "2"
 members = ["crates/core", "crates/edge", "crates/controller"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 license = "LicenseRef-Proprietary"
