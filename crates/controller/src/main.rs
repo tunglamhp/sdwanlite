@@ -2961,14 +2961,28 @@ mod tests {
     }
 
     #[test]
-    fn console_html_has_login_demo_and_no_secrets() {
+    fn console_html_plain_language_accessibility_and_no_secrets() {
         let html = CONSOLE_HTML;
-        assert!(html.contains("DEMO"), "thiếu nhãn DEMO");
+        assert!(
+            html.contains("DỮ LIỆU MẪU"),
+            "thiếu nhãn dữ liệu mẫu tiếng đời thường"
+        );
         assert!(html.contains("Đăng nhập"), "thiếu màn đăng nhập");
         assert!(
-            html.contains("Chưa có site thật"),
+            html.contains("Chưa có chi nhánh thật"),
             "thiếu trạng thái trống thật"
         );
+        // Phase 3 dễ dùng: trợ năng là kiểm xác định, không chỉ lời hứa.
+        for token in [
+            "Bỏ qua tới nội dung chính",
+            "<main",
+            "aria-live",
+            "aria-pressed",
+            "aria-describedby",
+            "tabindex",
+        ] {
+            assert!(html.contains(token), "console thiếu trợ năng: {token}");
+        }
         assert!(
             !html.contains("$argon2"),
             "HTML không được chứa băm mật khẩu"

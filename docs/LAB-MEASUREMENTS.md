@@ -159,3 +159,16 @@ hợp, neo tin cậy/xoay khoá, validate ngữ nghĩa và các trần an toàn:
 
 Ngân sách Phase 1 giữ nguyên, không nới. Bằng chứng:
 `scripts/size-budget.sh` trong `scripts/verify.sh` bước 8 kèm kiểm âm.
+
+## Phase 3 dễ dùng (2026-12-26)
+
+Console tiếng đời thường + trợ năng (docs/UI-LEDGER.md mục 18-24) làm
+controller tăng 4.096 B: release + strip 1.601.920 → 1.606.016 B (biên
+còn 58.984 B so với ngân sách 1.665.000 B); edge giữ nguyên 1.500.512 B
+(ngân sách 1.560.000 B). Đo tác vụ bằng Chromium trên máy lab (trung vị
+3 lần, máy chủ giả lập API cho đo trước/sau cùng điều kiện): bước Tab
+đăng nhập 2→1, cập nhật trạng thái 2→1, tạo tài khoản 4→2; thời gian
+tự động hoá đăng nhập 370→417 ms, cập nhật 66→74 ms, tạo tài khoản
+194→210 ms — không đổi đáng kể trong nhiễu đo, không tuyên bố nhanh
+hơn. Chưa đo với người dùng thật, điện thoại thật hay trình đọc màn
+hình thật.

@@ -61,8 +61,9 @@ phần đời thường.
   số; nếu kiểm tra sức khoẻ sau khi áp thất bại, thiết bị tự quay về bản
   cấu hình trước.
 - **Console có đăng nhập/phân quyền** — trạng thái chi nhánh/thiết bị thật
-  bằng tiếng đời thường trước, kỹ thuật sau; đường/ứng dụng là DEMO xem
-  trước (dữ liệu mẫu tĩnh, luôn gắn nhãn DEMO), chưa có site thật thì ghi rõ
+  bằng tiếng đời thường trước, kỹ thuật sau; đường/ứng dụng là dữ liệu
+  mẫu xem trước (số mẫu tĩnh, luôn gắn nhãn DỮ LIỆU MẪU), chưa có chi
+  nhánh thật thì ghi rõ
   chưa có, không giả lập số liệu trực tiếp. Tài khoản quản trị xem và quản
   lý tài khoản, tài khoản chỉ xem không thay đổi được gì.
 
@@ -127,9 +128,10 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    console TLS tích hợp đăng nhập/phân quyền admin/chỉ xem + audit log,
    pentest lab nội bộ theo Rules of Engagement.
-2. **Tiếp theo:** Phase 3 dễ dùng (console tiếng đời thường, trợ năng,
-   đo bước/thời gian tác vụ) rồi mở rộng tính năng trong ngân sách
-   dung lượng. Mỗi thay đổi qua cổng kiểm chứng 9 bước
+2. **Tiếp theo:** Phase 3 dễ dùng đã có trong lab (console tiếng đời
+   thường, trợ năng bàn phím/trình đọc màn hình, đo bước tác vụ — chi
+   tiết ở docs/UI-LEDGER.md); kế tiếp là mở rộng tính năng trong ngân
+   sách dung lượng. Mỗi thay đổi qua cổng kiểm chứng 9 bước
    (`scripts/verify.sh`) + pentest lab, chạy cả trên CI của repo.
 3. **Pilot một chi nhánh thật:** chỉ khi được phê duyệt riêng, có kế
    hoạch rollback, áp overlay lên interface thật được chứng minh và

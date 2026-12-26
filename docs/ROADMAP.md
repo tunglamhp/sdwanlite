@@ -21,7 +21,7 @@
 - [x] Xác thực hai chiều bằng vân tay chứng chỉ edge (mTLS lab, giả mạo bị chặn).
 - [x] Cấu hình ký số + rollback (lab: ký Ed25519, chống hạ cấp, health-check tự rollback, verify test + lab-test).
 - [x] Console tối thiểu lab (trạng thái chi nhánh/thiết bị thật;
-      đường/ứng dụng là DEMO xem trước gắn nhãn, chỉ lab/localhost):
+      đường/ứng dụng là dữ liệu mẫu xem trước gắn nhãn, chỉ lab/localhost):
       test controller + lab-test console + ảnh chụp docs/screenshots/,
       sổ lệch docs/UI-LEDGER.md. Cảnh báo chủ động chưa có.
 - [x] Console đăng nhập/phân quyền admin/chỉ xem trong lab (mã thiết lập một lần,
@@ -81,9 +81,24 @@ bằng chứng đo được mới sang phase sau.
   1.458.528 → 1.500.512 B, controller 1.553.768 → 1.601.920 B, vẫn
   trong ngân sách 1.560.000/1.665.000 B. Pilot mạng thật vẫn BLOCK:
   cần pentest độc lập, pháp lý dữ liệu, interface thật, duyệt riêng.
-- Phase 3 — Dễ dùng: console tiếng đời thường, trạng thái chi nhánh rõ
-  ràng, cảnh báo chủ động, kiểm tra với người dùng thật và trình đọc màn
-  hình; mọi màn hình qua sổ lệch UI và ảnh chụp thật.
+- [x] Phase 3 — Dễ dùng (console lab, test + verify 9/9, ảnh chụp
+  Chromium thật): console tiếng đời thường trước kỹ thuật (nhãn DỮ LIỆU
+  MẪU thay DEMO, "chưa có chi nhánh thật", cảnh báo lab viết lại dễ
+  hiểu, footer mili-giây/điểm thoại trên 5); trợ năng: liên kết bỏ qua
+  tới nội dung chính, mốc main, focus tiêu đề khi đổi màn (trước rơi về
+  BODY), vùng thông báo aria-live cho trình đọc màn hình, thông báo
+  thành công role=status, nút sáng/tối aria-pressed, gợi ý trường gắn
+  aria-describedby, viền ô nhập/nút phụ tương phản ≥3:1, nút Cập nhật
+  trạng thái vào mục chi nhánh; mục tiêu chạm ≥44px, không tràn ngang
+  390px. Đo tác vụ (Chromium, máy lab): Tab tới ô đầu đăng nhập 2→1,
+  Tab tới Cập nhật trạng thái sau đăng nhập 2→1, Tab tới ô tạo tài
+  khoản 4→2; thời gian tự động hoá trung vị 3 lần không đổi đáng kể
+  (đăng nhập 370→417 ms, cập nhật 66→74 ms, tạo tài khoản 194→210 ms,
+  nhiễu đo). Dung lượng controller 1.601.920 → 1.606.016 B, edge giữ
+  1.500.512 B, trong ngân sách. Bằng chứng: docs/UI-LEDGER.md mục
+  18-24, docs/screenshots/ 8 ảnh chụp lại, test trợ năng xác định trong
+  crates/controller. Chưa: cảnh báo chủ động, kiểm với người dùng
+  thật, trình đọc màn hình thật, điện thoại thật.
 - Phase 4 — Mở rộng tính năng trong ngân sách: QoS/đa WAN sâu hơn, chính
   sách theo ứng dụng, đo đường và chuyển đường tốt hơn; mỗi tính năng kèm
   số đo lab và kiểm tra dung lượng/RAM không vượt ngân sách.
