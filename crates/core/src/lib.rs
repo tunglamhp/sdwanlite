@@ -305,6 +305,54 @@ pub fn valid_name(name: &str) -> bool {
         && !name.ends_with('-')
 }
 
+/// Endpoint `host:port` hợp lệ: host là tên miền/IPv4 (chữ, số, `.`, `-`),
+/// cổng thập phân chuẩn 1..=65535 (không số 0 dẫn đầu). Không khoảng trắng
+/// hay ký tự điều khiển để endpoint không phá giao thức dòng/cấu hình.
+pub fn valid_endpoint(endpoint: &str) -> bool {
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && (port.len() == 1 || !port.starts_with('0'))
+        && port
+            .parse::<u32>()
+            .map(|v| (1..=65535).contains(&v))
+            .unwrap_or(false)
+}
+
+/// Vân tay chứng chỉ SHA-256 dạng chuẩn: đúng 64 ký tự hex thường.
+pub fn valid_cert_fingerprint(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Khoá công khai ký cấu hình dạng chuẩn: đúng 64 ký tự hex thường.
+pub fn valid_signing_public_key_hex(text: &str) -> bool {
+    valid_cert_fingerprint(text)
+}
+
+/// Địa chỉ overlay dạng chuẩn trong 10.77.0.0/16: viết thập phân không số
+/// 0 dẫn đầu, octet cuối 1..=254 (không địa chỉ mạng/broadcast của /24).
+/// So sánh dạng chuẩn hoá chặn `10.77.00.1` giả danh `10.77.0.1`.
+pub fn canonical_overlay_ip(text: &str) -> bool {
+    let Ok(ip) = text.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = ip.octets();
+    o[0] == 10 && o[1] == 77 && (1..=254).contains(&o[3]) && ip.to_string() == text
+}
+
 /// Cấp địa chỉ overlay tuần tự trong 10.77.0.0/16, bỏ qua .0/.255 mỗi /24.
 #[derive(Debug, Clone)]
 pub struct OverlayAllocator {
@@ -336,6 +384,9 @@ impl OverlayAllocator {
 
     /// Khôi phục bộ đếm từ các địa chỉ đã cấp (sau khi controller khởi động lại).
     pub fn observe(&mut self, ip: &str) {
+        if !canonical_overlay_ip(ip) {
+            return;
+        }
         let parts: Vec<&str> = ip.split('.').collect();
         if parts.len() == 4 && parts[0] == "10" && parts[1] == "77" {
             if let (Ok(third), Ok(fourth)) = (parts[2].parse::<u32>(), parts[3].parse::<u32>()) {
@@ -616,7 +667,7 @@ mod tests {
 // từ chối mọi gói sai chữ ký, sai người nhận hoặc hạ cấp phiên bản.
 // ---------------------------------------------------------------------------
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 /// Một gói cấu hình cho đúng một edge: chính sách 3 lớp + danh sách peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -645,9 +696,7 @@ impl SignedConfig {
 
     /// Ký bằng hạt giống khoá riêng 32 byte (chỉ controller giữ).
     pub fn sign(&self, seed: &[u8; 32]) -> String {
-        let key = SigningKey::from_bytes(seed);
-        let sig = key.sign(self.canonical().as_bytes());
-        hex_encode(&sig.to_bytes())
+        sign_bytes(seed, self.canonical().as_bytes())
     }
 
     /// Kiểm chữ ký bằng khoá công khai đã ghim (hex 64 ký tự).
@@ -667,49 +716,86 @@ impl SignedConfig {
         let Ok(key) = VerifyingKey::from_bytes(&pk) else {
             return false;
         };
-        key.verify(self.canonical().as_bytes(), &Signature::from_bytes(&sig))
+        // verify_strict: từ chối chữ ký/khoá không chuẩn (small-order,
+        // malleability) mà verify thường có thể chấp nhận.
+        key.verify_strict(self.canonical().as_bytes(), &Signature::from_bytes(&sig))
             .is_ok()
     }
 
     /// Phân tích gói nghiêm ngặt: đúng một version/site/edge theo thứ tự,
-    /// tên hợp lệ, phiên bản thập phân chuẩn, dòng CLASS/PEER đúng grammar.
+    /// tên hợp lệ, phiên bản thập phân chuẩn, dòng CLASS/PEER đúng grammar,
+    /// không trùng lớp/peer/IP/khoá, IP overlay dạng chuẩn, endpoint chuẩn.
+    /// Trần số dòng/độ dài dòng chặn gói phình bộ nhớ trước khi verify.
     pub fn parse(lines: &[String]) -> Option<SignedConfig> {
-        if lines.len() < 3 {
+        if lines.len() < 3 || lines.len() > 4099 {
+            return None;
+        }
+        if lines
+            .iter()
+            .any(|l| l.len() > 512 || l.trim() != l || l.contains('\t'))
+        {
             return None;
         }
         let version_raw = lines[0].strip_prefix("version ")?;
         if version_raw.is_empty()
+            || version_raw.len() > 19
             || !version_raw.bytes().all(|b| b.is_ascii_digit())
             || (version_raw.len() > 1 && version_raw.starts_with('0'))
         {
             return None;
         }
         let version: u64 = version_raw.parse().ok()?;
+        if version == 0 {
+            return None;
+        }
         let site = lines[1].strip_prefix("site ")?;
         let edge = lines[2].strip_prefix("edge ")?;
         if !valid_name(site) || !valid_name(edge) {
             return None;
         }
         let mut body = Vec::new();
+        let mut classes: Vec<&str> = Vec::new();
+        let mut peers: Vec<(&str, &str, &str, &str)> = Vec::new();
         for line in &lines[3..] {
-            let f: Vec<&str> = line.split_whitespace().collect();
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.iter().any(|x| x.is_empty()) {
+                return None;
+            }
             let ok = match f.as_slice() {
-                ["CLASS", name, ..] => {
-                    valid_name(name) && f.len() >= 3 && f[2..].iter().all(|kv| kv.contains('='))
+                ["CLASS", name, kv @ ..] => {
+                    !kv.is_empty()
+                        && valid_name(name)
+                        && !classes.contains(name)
+                        && kv.iter().all(|item| {
+                            item.split_once('=').is_some_and(|(k, v)| {
+                                !k.is_empty()
+                                    && k.chars().all(|c| {
+                                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+                                    })
+                                    && v.parse::<f64>()
+                                        .map(|n| n.is_finite() && n >= 0.0)
+                                        .unwrap_or(false)
+                            })
+                        })
+                        && {
+                            classes.push(name);
+                            true
+                        }
                 }
                 ["PEER", s, e, key, ip, ep] => {
-                    valid_name(s)
+                    let dup = peers
+                        .iter()
+                        .any(|(ps, pe, pk, pip)| (ps, pe) == (s, e) || pk == key || pip == ip);
+                    let ok = valid_name(s)
                         && valid_name(e)
                         && valid_wireguard_public_key(key)
-                        && ip.parse::<std::net::Ipv4Addr>().is_ok()
-                        && (*ep == "-"
-                            || ep
-                                .rsplit_once(':')
-                                .map(|(h, port)| {
-                                    !h.is_empty()
-                                        && port.parse::<u16>().map(|v| v > 0).unwrap_or(false)
-                                })
-                                .unwrap_or(false))
+                        && canonical_overlay_ip(ip)
+                        && (*ep == "-" || valid_endpoint(ep))
+                        && !dup;
+                    if ok {
+                        peers.push((s, e, key, ip));
+                    }
+                    ok
                 }
                 _ => false,
             };
@@ -725,6 +811,199 @@ impl SignedConfig {
             lines: body,
         })
     }
+}
+
+/// Ký byte tuỳ ý bằng hạt giống; bản sao hạt giống và SigningKey đều bị
+/// xoá khỏi bộ nhớ sau khi ký (zeroize), không để khoá riêng nằm lại.
+pub fn sign_bytes(seed: &[u8; 32], message: &[u8]) -> String {
+    let mut copy = *seed;
+    let key = SigningKey::from_bytes(&copy);
+    // Xoá bản sao ngay khi SigningKey đã giữ khoá (SigningKey tự zeroize
+    // khi drop nhờ feature zeroize của ed25519-dalek).
+    for b in copy.iter_mut() {
+        // SAFETY: ghi volatile vào bộ nhớ của chính biến cục bộ này.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    let sig = key.sign(message);
+    hex_encode(&sig.to_bytes())
+}
+
+/// Kiểm chữ ký nghiêm ngặt (verify_strict) cho byte tuỳ ý.
+pub fn verify_bytes_strict(public_key_hex: &str, message: &[u8], signature_hex: &str) -> bool {
+    let Some(pk) = hex_decode(public_key_hex) else {
+        return false;
+    };
+    let Ok(pk): Result<[u8; 32], _> = pk.try_into() else {
+        return false;
+    };
+    let Some(sig) = hex_decode(signature_hex) else {
+        return false;
+    };
+    let Ok(sig): Result<[u8; 64], _> = sig.try_into() else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&pk) else {
+        return false;
+    };
+    key.verify_strict(message, &Signature::from_bytes(&sig))
+        .is_ok()
+}
+
+/// Trạng thái một khoá ký trong sổ neo tin cậy (trust anchor) của edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustStatus {
+    /// Khoá đang được tin để ký cấu hình mới.
+    Active,
+    /// Khoá đã bị thay bằng khoá mới qua tuyên bố xoay khoá ký bởi chính nó.
+    /// Gói cũ ký bằng khoá này chỉ còn dùng cho rollback cục bộ đã áp trước.
+    Superseded,
+    /// Khoá bị thu hồi (nghi lộ): mọi gói ký bằng khoá này đều bị từ chối,
+    /// kể cả rollback.
+    Revoked,
+}
+
+impl TrustStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrustStatus::Active => "active",
+            TrustStatus::Superseded => "superseded",
+            TrustStatus::Revoked => "revoked",
+        }
+    }
+    pub fn parse(text: &str) -> Option<TrustStatus> {
+        match text {
+            "active" => Some(TrustStatus::Active),
+            "superseded" => Some(TrustStatus::Superseded),
+            "revoked" => Some(TrustStatus::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// Sổ neo tin cậy bền của edge: danh sách khoá công khai ký cấu hình kèm
+/// trạng thái, lưu dạng TSV `pubkey_hex \t trạng_thái`. Phân tích nghiêm
+/// ngặt, fail-closed: dòng hỏng/trùng/không đúng một khoá active = lỗi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAnchor {
+    pub entries: Vec<(String, TrustStatus)>,
+}
+
+impl TrustAnchor {
+    pub fn new_active(public_key_hex: &str) -> Option<TrustAnchor> {
+        if !valid_signing_public_key_hex(public_key_hex) {
+            return None;
+        }
+        Some(TrustAnchor {
+            entries: vec![(public_key_hex.to_string(), TrustStatus::Active)],
+        })
+    }
+
+    pub fn parse(text: &str) -> Option<TrustAnchor> {
+        if text.len() > 64 * 1024 {
+            return None;
+        }
+        let mut entries: Vec<(String, TrustStatus)> = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (key, status) = line.split_once('\t')?;
+            if !valid_signing_public_key_hex(key)
+                || entries.iter().any(|(k, _)| k == key)
+                || entries.len() >= 64
+            {
+                return None;
+            }
+            entries.push((key.to_string(), TrustStatus::parse(status)?));
+        }
+        // Đúng một khoá active: 0 active là mất đường nhận cấu hình, từ 2
+        // active trở lên là sổ đã bị sửa/hỏng — cả hai đều fail-closed.
+        if entries
+            .iter()
+            .filter(|(_, s)| *s == TrustStatus::Active)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        Some(TrustAnchor { entries })
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for (key, status) in &self.entries {
+            out.push_str(&format!("{key}\t{}\n", status.as_str()));
+        }
+        out
+    }
+
+    pub fn status_of(&self, public_key_hex: &str) -> Option<TrustStatus> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == public_key_hex)
+            .map(|(_, s)| *s)
+    }
+
+    /// Khoá có được ký cấu hình MỚI không (chỉ active).
+    pub fn trusts_for_new(&self, public_key_hex: &str) -> bool {
+        self.status_of(public_key_hex) == Some(TrustStatus::Active)
+    }
+
+    /// Khoá có được dùng để kiểm gói ĐÃ áp trước (rollback) không:
+    /// active hoặc superseded; revoked thì không bao giờ.
+    pub fn trusts_for_rollback(&self, public_key_hex: &str) -> bool {
+        matches!(
+            self.status_of(public_key_hex),
+            Some(TrustStatus::Active) | Some(TrustStatus::Superseded)
+        )
+    }
+
+    /// Áp tuyên bố xoay khoá: khoá cũ phải đang active, khoá mới chưa có
+    /// trong sổ; sau xoay khoá cũ thành superseded, khoá mới thành active.
+    pub fn apply_rotation(&mut self, old_hex: &str, new_hex: &str) -> bool {
+        if !valid_signing_public_key_hex(new_hex)
+            || self.status_of(old_hex) != Some(TrustStatus::Active)
+            || self.status_of(new_hex).is_some()
+        {
+            return false;
+        }
+        for (key, status) in self.entries.iter_mut() {
+            if key == old_hex {
+                *status = TrustStatus::Superseded;
+            }
+        }
+        self.entries
+            .push((new_hex.to_string(), TrustStatus::Active));
+        true
+    }
+
+    /// Thu hồi một khoá. Không thu hồi được khoá active cuối cùng (edge sẽ
+    /// mất đường nhận cấu hình; phải xoay sang khoá mới trước).
+    pub fn revoke(&mut self, public_key_hex: &str) -> bool {
+        let active_count = self
+            .entries
+            .iter()
+            .filter(|(_, s)| *s == TrustStatus::Active)
+            .count();
+        let Some((_, status)) = self.entries.iter_mut().find(|(k, _)| k == public_key_hex) else {
+            return false;
+        };
+        if *status == TrustStatus::Revoked {
+            return true;
+        }
+        if *status == TrustStatus::Active && active_count <= 1 {
+            return false;
+        }
+        *status = TrustStatus::Revoked;
+        true
+    }
+}
+
+/// Nội dung chuẩn hoá của tuyên bố xoay khoá ký, do khoá CŨ ký:
+/// edge chỉ chấp nhận khoá mới khi khoá cũ đang active ký tuyên bố này.
+pub fn rotation_statement(old_hex: &str, new_hex: &str, kind: &str) -> String {
+    format!("sdwanlite-signing-rotation-v1\nold {old_hex}\nnew {new_hex}\nkind {kind}\n")
 }
 
 /// Khoá công khai (hex) suy ra từ hạt giống khoá riêng.
@@ -819,5 +1098,195 @@ mod signed_config_tests {
         assert!(!accepts_version(7, 7));
         assert!(!accepts_version(6, 7));
         assert!(accepts_version(1, 0));
+    }
+
+    #[test]
+    fn semantic_validators_reject_noncanonical_forms() {
+        assert!(canonical_overlay_ip("10.77.0.1"));
+        assert!(canonical_overlay_ip("10.77.255.254"));
+        for bad in [
+            "10.77.00.1",
+            "10.77.0.0",
+            "10.77.0.255",
+            "10.78.0.1",
+            "10.77.0.1 ",
+            "010.77.0.1",
+            "10.77.0",
+            "10.77.0.999",
+        ] {
+            assert!(!canonical_overlay_ip(bad), "{bad}");
+        }
+        assert!(valid_endpoint("203.0.113.10:51820"));
+        assert!(valid_endpoint("branch.example.com:51820"));
+        for bad in [
+            "host:0",
+            "host:65536",
+            "host:051820",
+            "host:",
+            ":51820",
+            "ho st:51820",
+            "host:51820:1",
+            "-host:51820",
+            "a..b:51820",
+            "host:abc",
+            "host\t:51820",
+        ] {
+            assert!(!valid_endpoint(bad), "{bad}");
+        }
+        assert!(valid_cert_fingerprint(&"ab".repeat(32)));
+        assert!(!valid_cert_fingerprint(&"AB".repeat(32)));
+        assert!(!valid_cert_fingerprint(&"ab".repeat(31)));
+        assert!(!valid_cert_fingerprint(&"zz".repeat(32)));
+    }
+
+    #[test]
+    fn parse_rejects_duplicates_and_noncanonical_peer_ip() {
+        let base = vec![
+            "version 7".to_string(),
+            "site hub".to_string(),
+            "edge edge-1".to_string(),
+            "CLASS realtime max_latency_ms=150".to_string(),
+            "PEER branch-a edge-2 AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= 10.77.0.2 -"
+                .to_string(),
+        ];
+        assert!(SignedConfig::parse(&base).is_some());
+        let mut dup_ip = base.clone();
+        dup_ip.push(
+            "PEER branch-b edge-3 AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM= 10.77.0.2 -".into(),
+        );
+        assert!(SignedConfig::parse(&dup_ip).is_none(), "trùng IP");
+        let mut dup_class = base.clone();
+        dup_class.push("CLASS realtime max_latency_ms=1".into());
+        assert!(SignedConfig::parse(&dup_class).is_none(), "trùng lớp");
+        let mut noncanonical = base.clone();
+        noncanonical[4] = noncanonical[4].replace("10.77.0.2", "10.77.00.2");
+        assert!(
+            SignedConfig::parse(&noncanonical).is_none(),
+            "IP không chuẩn"
+        );
+        let mut outside = base.clone();
+        outside[4] = outside[4].replace("10.77.0.2", "192.168.1.2");
+        assert!(SignedConfig::parse(&outside).is_none(), "IP ngoài overlay");
+        let mut bad_kv = base.clone();
+        bad_kv[3] = "CLASS realtime max_latency_ms=abc".into();
+        assert!(SignedConfig::parse(&bad_kv).is_none(), "kv không phải số");
+        let mut double_space = base.clone();
+        double_space[3] = "CLASS  realtime max_latency_ms=150".into();
+        assert!(
+            SignedConfig::parse(&double_space).is_none(),
+            "khoảng trắng kép"
+        );
+    }
+
+    #[test]
+    fn trust_anchor_rotation_and_revocation_rules() {
+        let old = signing_public_key_hex(&[3u8; 32]);
+        let new = signing_public_key_hex(&[4u8; 32]);
+        let mut anchor = TrustAnchor::new_active(&old).unwrap();
+        assert!(anchor.trusts_for_new(&old));
+        // Tuyên bố xoay khoá do khoá cũ ký kiểm được nghiêm ngặt.
+        let stmt = rotation_statement(&old, &new, "rotate");
+        let sig = sign_bytes(&[3u8; 32], stmt.as_bytes());
+        assert!(verify_bytes_strict(&old, stmt.as_bytes(), &sig));
+        assert!(!verify_bytes_strict(&new, stmt.as_bytes(), &sig));
+        assert!(anchor.apply_rotation(&old, &new));
+        assert!(!anchor.trusts_for_new(&old), "khoá cũ không ký gói mới");
+        assert!(
+            anchor.trusts_for_rollback(&old),
+            "khoá cũ còn kiểm rollback"
+        );
+        assert!(anchor.trusts_for_new(&new));
+        // Xoay lại bằng khoá đã superseded bị từ chối.
+        assert!(!anchor.apply_rotation(&old, &signing_public_key_hex(&[5u8; 32])));
+        // Thu hồi khoá cũ: rollback bằng khoá đó cũng bị chặn.
+        assert!(anchor.revoke(&old));
+        assert!(!anchor.trusts_for_rollback(&old));
+        // Không thu hồi khoá active cuối cùng.
+        assert!(!anchor.revoke(&new));
+        // Render/parse khứ hồi, dòng hỏng fail-closed.
+        assert_eq!(TrustAnchor::parse(&anchor.render()), Some(anchor.clone()));
+        assert!(TrustAnchor::parse("hong\n").is_none());
+        assert!(
+            TrustAnchor::parse(&format!("{new}\trevoked\n")).is_none(),
+            "không còn khoá active phải fail-closed"
+        );
+        assert!(
+            TrustAnchor::parse(&format!("{new}\tactive\n{new}\tactive\n")).is_none(),
+            "trùng khoá"
+        );
+        assert!(
+            TrustAnchor::parse(&format!("{old}\tactive\n{new}\tactive\n")).is_none(),
+            "hai khoá active phải fail-closed"
+        );
+    }
+
+    /// Property/fuzz mức lab: bộ sinh giả ngẫu nhiên xác định (LCG) đột biến
+    /// đầu vào parse; bất biến: không panic, và mọi gói parse được đều có
+    /// dạng chuẩn (parse lại canonical cho cùng kết quả).
+    #[test]
+    fn parse_fuzz_mutations_never_panic_and_stay_canonical() {
+        let seed_lines: Vec<String> = sample()
+            .canonical()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        let mut state: u64 = 0x5d77_2026_1226;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..4000 {
+            let mut lines = seed_lines.clone();
+            for _ in 0..(next() % 4) {
+                match next() % 5 {
+                    0 => {
+                        if !lines.is_empty() {
+                            let i = (next() as usize) % lines.len();
+                            lines.remove(i);
+                        }
+                    }
+                    1 => {
+                        let i = (next() as usize) % (lines.len() + 1);
+                        lines.insert(i, format!("PEER x{} y z 10.77.0.9 -", next() % 100));
+                    }
+                    2 => {
+                        if !lines.is_empty() {
+                            let i = (next() as usize) % lines.len();
+                            let mut bytes = lines[i].clone().into_bytes();
+                            if !bytes.is_empty() {
+                                let j = (next() as usize) % bytes.len();
+                                bytes[j] = b'!' + (next() % 90) as u8;
+                                lines[i] = String::from_utf8_lossy(&bytes).into_owned();
+                            }
+                        }
+                    }
+                    3 => lines.push("CLASS realtime max_latency_ms=1".to_string()),
+                    _ => {
+                        if lines.len() > 1 {
+                            let i = (next() as usize) % lines.len();
+                            let j = (next() as usize) % lines.len();
+                            lines.swap(i, j);
+                        }
+                    }
+                }
+            }
+            if let Some(cfg) = SignedConfig::parse(&lines) {
+                let again: Vec<String> = cfg
+                    .canonical()
+                    .lines()
+                    .skip(1)
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(SignedConfig::parse(&again), Some(cfg));
+            }
+            // Validator cũng không panic với chuỗi đột biến.
+            let junk = format!("x{}:{}", next(), next() % 100000);
+            let _ = valid_endpoint(&junk);
+            let _ = canonical_overlay_ip(&junk);
+            let _ = TrustAnchor::parse(&junk);
+        }
     }
 }

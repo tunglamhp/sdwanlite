@@ -3,6 +3,48 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.3.0] — lab preview (2026-12-26)
+
+Phase 2 an toàn, vẫn là bản lab, chưa pilot mạng thật.
+
+Đã có, kèm bằng chứng:
+
+- Console TLS tích hợp mặc định (rustls, chứng chỉ tự sinh riêng, vân
+  tay SHA-256 in ở console máy chủ để so khớp/ghim, cookie Secure mặc
+  định khi TLS); HTTP rõ chỉ loopback khi chọn `--http`, nghe ngoài
+  loopback qua HTTP bị từ chối khởi động. `X-Forwarded-Proto` chỉ được
+  tin khi bật rõ trust-proxy. Bằng chứng: test controller,
+  `scripts/lab-test.sh`, `scripts/pentest-lab.sh`.
+- Đóng nợ QC: validate ngữ nghĩa sổ đăng ký khi nạp (fail-closed),
+  mutex poison fail-closed, đổi danh tính edge bắt buộc mã mới và không
+  trùng khoá/vân tay với edge khác, khoá identity/TLS 0600 ngay từ lúc
+  tạo, zeroize khoá ký, kiểm chữ ký nghiêm ngặt, trần gói cấu hình
+  256 KiB, tmp ghi nguyên tử duy nhất và dọn khi lỗi, khoá tạm dò mã
+  đăng ký, trần tham số Argon2id/phiên/bộ đếm. Bằng chứng: test
+  controller/core (gồm property/fuzz đầu vào parse), lab-test.
+- Xoay/thu hồi khoá ký cấu hình + sổ neo tin cậy bền trên edge có
+  rollback; khôi phục admin duy nhất qua truy cập file máy chủ có
+  audit. Bằng chứng: `scripts/lab-test.sh`.
+- SBOM sinh từ Cargo.lock (`docs/SBOM.md`, verify kiểm lệch);
+  `cargo audit` chưa chạy được vì công cụ không có sẵn trên máy lab,
+  ghi rõ chưa rà CVE thay vì tuyên bố không có CVE.
+- Pentest lab nội bộ theo Rules of Engagement: `docs/PENTEST-LAB.md`,
+  `scripts/pentest-lab.sh` PASS toàn bộ vòng này, phát hiện đã sửa
+  trong vòng kèm mức độ.
+- Dung lượng release+strip: edge 1.458.528 → 1.500.512 B, controller
+  1.553.768 → 1.601.920 B (đo lại sau vòng sửa QC Phase 2), vẫn trong ngân sách Phase 1
+  (1.560.000/1.665.000 B), không nới ngân sách.
+
+- Vòng sửa QC độc lập Phase 2 (2026-12-26): revoke khoá ký purge luôn
+  `.prev` còn sót (rollback sau revoke không hồi sinh khoá cũ), audit
+  thao tác nhạy cảm fail-closed, sổ cụt fail-closed, neo tin cậy đúng
+  một khoá active, ngân sách dung lượng luôn build trước khi đo, CI
+  verify đồng bộ vào cây. Bằng chứng: test 50/0, verify 9/9, LAB PASS,
+  pentest-lab 20/20 + console 23/23 trên máy vận hành.
+
+Chưa có / chưa chứng minh: pentest độc lập ngoài đội, pháp lý dữ liệu,
+áp overlay/QoS lên interface thật, pilot mạng thật (vẫn BLOCK).
+
 ## [0.2.0] — lab preview (2026-12-26)
 
 Thêm đăng nhập/phân quyền cho console, vẫn là bản lab, chưa pilot mạng thật.

@@ -125,6 +125,8 @@ if bash scripts/size-budget.sh check "$NEG_TMP" 1560000 >/dev/null 2>&1; then
 fi
 rm -f "$NEG_TMP"
 echo "ok: ngân sách dung lượng (kiểm âm bắt đúng file vượt ngân sách)"
+# SBOM phải khớp Cargo.lock (dependency đổi mà SBOM cũ là FAIL).
+bash scripts/sbom.sh --check
 
 echo "== 9/9 lab đầu-cuối"
 bash scripts/lab-test.sh

@@ -11,10 +11,15 @@
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
 //! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
-//! - `console <store> [addr]` -> console web lab có đăng nhập/phân quyền
-//!   admin/viewer (HTTP tối giản tự viết bằng std, trần kích thước request,
-//!   timeout). Mặc định nghe localhost qua HTTP cho lab; chưa có TLS tích
-//!   hợp, phơi ra mạng cần reverse proxy TLS.
+//! - `rotate-signing-key|revoke-signing-key|rollback-signing-key|
+//!   purge-previous-signing-key <store>` -> xoay/thu hồi khoá ký kèm tuyên
+//!   bố do khoá cũ ký cho edge (cần khởi động lại controller).
+//! - `recover-admin <store> <username>` -> khôi phục admin qua truy cập
+//!   file máy chủ, mật khẩu từ biến môi trường, có audit.
+//! - `console <store> [addr] [--tls|--http]` -> console web lab có đăng
+//!   nhập/phân quyền admin/viewer. Mặc định TLS tích hợp chứng chỉ tự
+//!   sinh (vân tay in ra để so khớp/ghim, cookie Secure mặc định);
+//!   `--http` chỉ nghe loopback.
 //! - `PING` -> `PONG`
 //!
 //! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
@@ -23,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -31,9 +36,91 @@ use sha2::{Digest, Sha256};
 mod auth;
 
 use sdwan_core::{
-    hex_decode, hex_encode, signing_public_key_hex, valid_name, valid_wireguard_public_key,
-    EdgeRecord, OverlayAllocator, SignedConfig,
+    canonical_overlay_ip, hex_decode, hex_encode, rotation_statement, sign_bytes,
+    signing_public_key_hex, valid_cert_fingerprint, valid_endpoint, valid_name,
+    valid_wireguard_public_key, EdgeRecord, OverlayAllocator, SignedConfig,
 };
+
+/// Khoá mutex fail-closed: nếu mutex đã bị poison (một thread panic khi
+/// đang giữ khoá, trạng thái có thể dở dang) thì từ chối thao tác thay vì
+/// tiếp tục trên trạng thái không chắc chắn hoặc panic dây chuyền.
+fn lock_mutex<'a, T>(mutex: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+    mutex.lock().ok()
+}
+
+/// Tên file tạm duy nhất cho ghi nguyên tử: pid + thời gian nano + bộ đếm,
+/// nên tmp sót từ lần crash trước không chặn lần ghi sau và hai tiến trình
+/// không giẫm nhau. File tạm luôn tạo mới (create_new) quyền 0600.
+fn unique_tmp_path(path: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{path}.tmp{}-{nanos}-{n}", std::process::id())
+}
+
+/// Ghi file mới quyền cho trước ngay từ lúc tạo (không cửa sổ umask,
+/// không đi theo symlink có sẵn vì create_new).
+fn write_new_file(path: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    sync_parent_dir(path)
+}
+
+fn sync_parent_dir(path: &str) -> std::io::Result<()> {
+    let parent = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Ghi nguyên tử một file bí mật/nội dung: tmp duy nhất 0600 + fsync +
+/// rename + sync thư mục; lỗi ở bất kỳ bước nào cũng dọn tmp, không sót.
+fn write_atomic_secret(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = unique_tmp_path(path);
+    let result = (|| -> std::io::Result<()> {
+        write_new_file(&tmp, bytes, 0o600)?;
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        sync_parent_dir(path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Đọc file có trần kích thước (fail-closed khi vượt trần).
+fn read_bounded_file(path: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-too-large",
+        ));
+    }
+    Ok(buf)
+}
 
 struct PendingCode {
     site: String,
@@ -48,6 +135,9 @@ struct Registry {
     allocator: OverlayAllocator,
     config_version: u64,
     store_path: String,
+    /// Đếm lần đăng ký sai mã theo site/edge (chỉ trong bộ nhớ): chặn dò
+    /// mã đăng ký và cạn tài nguyên; không lưu đĩa.
+    enroll_failures: std::collections::HashMap<String, (u32, u64)>,
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -76,102 +166,198 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 impl Registry {
     fn load(store_path: &str) -> Self {
-        let mut reg = Registry {
+        // Một file duy nhất: dòng edge, rồi "#codes", rồi dòng mã, rồi
+        // "#config-version". Dòng hỏng = dừng ồn ào kèm số dòng, không bỏ
+        // qua lặng lẽ (bỏ qua sẽ cấp trùng địa chỉ overlay).
+        let bytes = match read_bounded_file(store_path, 4 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Registry::empty(store_path)
+            }
+            Err(e) => panic!("không đọc được sổ đăng ký {store_path}: {e}"),
+        };
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|_| panic!("sổ đăng ký hỏng: không phải UTF-8"));
+        Registry::parse(&text, store_path).unwrap_or_else(|e| panic!("sổ đăng ký hỏng: {e}"))
+    }
+
+    fn empty(store_path: &str) -> Self {
+        Registry {
             edges: BTreeMap::new(),
             codes: Vec::new(),
             allocator: OverlayAllocator::default(),
             config_version: 0,
             store_path: store_path.to_string(),
-        };
-        // Một file duy nhất: dòng edge, rồi "#codes", rồi dòng mã.
-        // Dòng hỏng = dừng ồn ào kèm số dòng, không bỏ qua lặng lẽ
-        // (bỏ qua sẽ cấp trùng địa chỉ overlay).
-        let text = match std::fs::read_to_string(store_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return reg,
-            Err(e) => panic!("không đọc được sổ đăng ký {store_path}: {e}"),
-        };
-        let mut in_codes = false;
-        let mut in_version = false;
+            enroll_failures: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Phân tích + validate ngữ nghĩa toàn bộ sổ khi nạp (fail-closed):
+    /// tên/khoá/vân tay/endpoint đúng dạng chuẩn, IP overlay dạng chuẩn
+    /// trong dải, không trùng site/edge/IP/khoá/vân tay/mã chờ, thứ tự
+    /// mục cố định, phiên bản và hạn mã là số thập phân chuẩn.
+    fn parse(text: &str, store_path: &str) -> Result<Self, String> {
+        if text.len() > 4 * 1024 * 1024 {
+            return Err("sổ quá lớn".to_string());
+        }
+        let mut reg = Registry::empty(store_path);
+        #[derive(PartialEq)]
+        enum Section {
+            Edges,
+            Codes,
+            Version,
+            Done,
+        }
+        let mut section = Section::Edges;
+        let mut seen_any_line = false;
         let mut seen_ips = std::collections::BTreeSet::new();
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut seen_fingerprints = std::collections::BTreeSet::new();
+        let mut seen_code_targets = std::collections::BTreeSet::new();
+        let mut seen_code_hashes = std::collections::BTreeSet::new();
+        let canonical_u64 = |raw: &str| -> Option<u64> {
+            if raw.is_empty()
+                || raw.len() > 19
+                || !raw.bytes().all(|b| b.is_ascii_digit())
+                || (raw.len() > 1 && raw.starts_with('0'))
+            {
+                return None;
+            }
+            raw.parse().ok()
+        };
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;
+            let bad = |why: &str| format!("dòng {lineno}: {why}");
             if line.is_empty() {
                 continue;
             }
-            if line == "#codes" {
-                in_codes = true;
-                in_version = false;
-                continue;
+            seen_any_line = true;
+            if line.len() > 1024 || line.contains('\r') {
+                return Err(bad("dòng quá dài hoặc chứa CR"));
             }
-            if line == "#config-version" {
-                in_version = true;
-                in_codes = false;
-                continue;
-            }
-            if in_version {
-                reg.config_version = line.parse::<u64>().unwrap_or_else(|_| {
-                    panic!("sổ đăng ký hỏng dòng {lineno}: phiên bản cấu hình không phải số")
-                });
-                continue;
-            }
-            let f: Vec<&str> = line.split('\t').collect();
-            if in_codes {
-                if f.len() != 4 {
-                    panic!("sổ đăng ký hỏng dòng {lineno}: mã chờ cần 4 trường");
+            match line {
+                "#codes" => {
+                    if section != Section::Edges {
+                        return Err(bad("mục #codes sai thứ tự/trùng"));
+                    }
+                    section = Section::Codes;
+                    continue;
                 }
-                let exp = f[3].parse::<u64>().unwrap_or_else(|_| {
-                    panic!("sổ đăng ký hỏng dòng {lineno}: hạn mã không phải số")
-                });
-                reg.codes.push(PendingCode {
-                    site: f[0].to_string(),
-                    edge: f[1].to_string(),
-                    code_hash_hex: f[2].to_string(),
-                    expires_unix: exp,
-                });
-            } else {
-                if f.len() != 5 && f.len() != 6 {
-                    panic!("sổ đăng ký hỏng dòng {lineno}: edge cần 5-6 trường");
+                "#config-version" => {
+                    if section != Section::Codes {
+                        return Err(bad("mục #config-version sai thứ tự/trùng"));
+                    }
+                    section = Section::Version;
+                    continue;
                 }
-                let rec = EdgeRecord {
-                    site: f[0].to_string(),
-                    edge: f[1].to_string(),
-                    public_key: f[2].to_string(),
-                    overlay_ip: f[3].to_string(),
-                    endpoint: if f[4] == "-" {
-                        None
-                    } else {
-                        Some(f[4].to_string())
-                    },
-                    cert_fingerprint: if f.len() == 6 && f[5] != "-" {
+                _ => {}
+            }
+            match section {
+                Section::Version => {
+                    reg.config_version = canonical_u64(line)
+                        .ok_or_else(|| bad("phiên bản cấu hình không phải số chuẩn"))?;
+                    section = Section::Done;
+                }
+                Section::Done => return Err(bad("nội dung thừa sau phiên bản cấu hình")),
+                Section::Codes => {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 4 {
+                        return Err(bad("mã chờ cần 4 trường"));
+                    }
+                    if !valid_name(f[0]) || !valid_name(f[1]) {
+                        return Err(bad("tên site/edge của mã chờ không hợp lệ"));
+                    }
+                    if !valid_cert_fingerprint(f[2]) {
+                        return Err(bad("băm mã chờ không phải hex 64 chuẩn"));
+                    }
+                    let exp =
+                        canonical_u64(f[3]).ok_or_else(|| bad("hạn mã không phải số chuẩn"))?;
+                    if !seen_code_targets.insert((f[0].to_string(), f[1].to_string())) {
+                        return Err(bad("trùng mã chờ cho cùng site/edge"));
+                    }
+                    if !seen_code_hashes.insert(f[2].to_string()) {
+                        return Err(bad("trùng băm mã chờ"));
+                    }
+                    reg.codes.push(PendingCode {
+                        site: f[0].to_string(),
+                        edge: f[1].to_string(),
+                        code_hash_hex: f[2].to_string(),
+                        expires_unix: exp,
+                    });
+                }
+                Section::Edges => {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 5 && f.len() != 6 {
+                        return Err(bad("edge cần 5-6 trường"));
+                    }
+                    if !valid_name(f[0]) || !valid_name(f[1]) {
+                        return Err(bad("tên site/edge không hợp lệ"));
+                    }
+                    if !valid_wireguard_public_key(f[2]) {
+                        return Err(bad("khoá công khai không hợp lệ"));
+                    }
+                    if !canonical_overlay_ip(f[3]) {
+                        return Err(bad("địa chỉ overlay không dạng chuẩn/trong dải"));
+                    }
+                    if f[4] != "-" && !valid_endpoint(f[4]) {
+                        return Err(bad("endpoint không hợp lệ"));
+                    }
+                    let fingerprint = if f.len() == 6 && f[5] != "-" {
+                        if !valid_cert_fingerprint(f[5]) {
+                            return Err(bad("vân tay chứng chỉ không phải hex 64 chuẩn"));
+                        }
                         Some(f[5].to_string())
                     } else {
                         None
-                    },
-                };
-                if !seen_ips.insert(rec.overlay_ip.clone()) {
-                    panic!(
-                        "sổ đăng ký hỏng dòng {lineno}: trùng địa chỉ overlay {}",
-                        rec.overlay_ip
-                    );
-                }
-                reg.allocator.observe(&rec.overlay_ip);
-                if reg
-                    .edges
-                    .insert((rec.site.clone(), rec.edge.clone()), rec)
-                    .is_some()
-                {
-                    panic!("sổ đăng ký hỏng dòng {lineno}: trùng site/edge");
+                    };
+                    if !seen_ips.insert(f[3].to_string()) {
+                        return Err(format!("dòng {lineno}: trùng địa chỉ overlay {}", f[3]));
+                    }
+                    if !seen_keys.insert(f[2].to_string()) {
+                        return Err(bad("trùng khoá công khai giữa hai edge"));
+                    }
+                    if let Some(fp) = &fingerprint {
+                        if !seen_fingerprints.insert(fp.clone()) {
+                            return Err(bad("trùng vân tay chứng chỉ giữa hai edge"));
+                        }
+                    }
+                    let rec = EdgeRecord {
+                        site: f[0].to_string(),
+                        edge: f[1].to_string(),
+                        public_key: f[2].to_string(),
+                        overlay_ip: f[3].to_string(),
+                        endpoint: if f[4] == "-" {
+                            None
+                        } else {
+                            Some(f[4].to_string())
+                        },
+                        cert_fingerprint: fingerprint,
+                    };
+                    reg.allocator.observe(&rec.overlay_ip);
+                    if reg
+                        .edges
+                        .insert((rec.site.clone(), rec.edge.clone()), rec)
+                        .is_some()
+                    {
+                        return Err(bad("trùng site/edge"));
+                    }
                 }
             }
         }
-        reg
+        // Sổ cụt fail-closed: file rỗng (khởi tạo lần đầu) hợp lệ, nhưng
+        // đã có nội dung thì bắt buộc đủ #codes + #config-version + số
+        // phiên bản. Thiếu mục nghĩa là ghi dở/hỏng — nạp tiếp sẽ quên
+        // mã chờ hoặc hạ mốc phiên bản cấu hình.
+        if seen_any_line && section != Section::Done {
+            return Err("sổ cụt: thiếu mục #codes/#config-version hoặc số phiên bản".to_string());
+        }
+        Ok(reg)
     }
 
     fn save(&self) -> std::io::Result<()> {
         // Sổ + mã trong MỘT file, một lần rename nguyên tử, fsync trước
         // rename và sync thư mục sau: không còn khe mã dùng lại được
-        // khi lưu thất bại một nửa.
+        // khi lưu thất bại một nửa. Tmp duy nhất, lỗi thì dọn tmp.
         let mut text = String::new();
         for rec in self.edges.values() {
             text.push_str(&format!(
@@ -192,32 +378,7 @@ impl Registry {
             ));
         }
         text.push_str(&format!("#config-version\n{}\n", self.config_version));
-        let tmp = format!("{}.tmp{}", self.store_path, std::process::id());
-        {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.store_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&self.store_path, std::fs::Permissions::from_mode(0o600));
-        }
-        let parent = std::path::Path::new(&self.store_path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        write_atomic_secret(&self.store_path, text.as_bytes())
     }
 
     /// Kiểm tra và tiêu huỷ mã một lần cho đúng site/edge. Sai/hết hạn: giữ nguyên.
@@ -237,6 +398,11 @@ impl Registry {
         }
     }
 
+    /// Đăng ký/đăng ký lại một edge. Người gọi (enroll_reply) đã kiểm mã
+    /// một lần mới cấp cho đúng site/edge này trước khi gọi: không có mã
+    /// mới thì không ghi đè được khoá/vân tay của danh tính cũ. Khoá hoặc
+    /// vân tay đang thuộc edge khác bị từ chối (chống chiếm danh tính).
+    /// Trả (địa chỉ overlay, danh tính có thay đổi không, có phải edge mới).
     fn enroll(
         &mut self,
         site: &str,
@@ -244,16 +410,42 @@ impl Registry {
         public_key: &str,
         endpoint: Option<String>,
         cert_fingerprint: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool, bool), String> {
         if !valid_name(site) || !valid_name(edge) {
             return Err("ERR invalid-name".to_string());
         }
         if !valid_wireguard_public_key(public_key) {
             return Err("ERR invalid-public-key".to_string());
         }
+        if let Some(ep) = &endpoint {
+            if !valid_endpoint(ep) {
+                return Err("ERR invalid-endpoint".to_string());
+            }
+        }
+        if let Some(fp) = &cert_fingerprint {
+            if !valid_cert_fingerprint(fp) {
+                return Err("ERR invalid-fingerprint".to_string());
+            }
+        }
         let key = (site.to_string(), edge.to_string());
+        for (other_key, rec) in &self.edges {
+            if *other_key == key {
+                continue;
+            }
+            if rec.public_key == public_key
+                || (cert_fingerprint.is_some()
+                    && rec.cert_fingerprint.is_some()
+                    && rec.cert_fingerprint == cert_fingerprint)
+            {
+                return Err("ERR identity-in-use".to_string());
+            }
+        }
         if let Some(existing) = self.edges.get_mut(&key) {
-            // Đăng ký lại cùng edge: giữ nguyên địa chỉ, cập nhật khoá/endpoint.
+            // Đăng ký lại cùng edge (đã chứng minh bằng mã mới): giữ nguyên
+            // địa chỉ, cập nhật khoá/endpoint/vân tay, báo rõ có đổi danh
+            // tính để ghi audit.
+            let changed = existing.public_key != public_key
+                || (cert_fingerprint.is_some() && existing.cert_fingerprint != cert_fingerprint);
             existing.public_key = public_key.to_string();
             if cert_fingerprint.is_some() {
                 existing.cert_fingerprint = cert_fingerprint;
@@ -262,7 +454,7 @@ impl Registry {
                 existing.endpoint = endpoint;
             }
             let ip = existing.overlay_ip.clone();
-            return Ok(ip);
+            return Ok((ip, changed, false));
         }
         let ip = self
             .allocator
@@ -279,18 +471,40 @@ impl Registry {
                 cert_fingerprint,
             },
         );
-        Ok(ip)
+        Ok((ip, false, true))
     }
 }
 
 /// Nạp lại sổ từ đĩa dưới khoá file: issue-code (tiến trình riêng) và
 /// controller đang chạy không ghi đè lẫn nhau.
-fn reload_locked(reg: &mut Registry) {
-    let fresh = Registry::load(&reg.store_path.clone());
-    reg.edges = fresh.edges;
-    reg.codes = fresh.codes;
-    reg.allocator = fresh.allocator;
-    reg.config_version = fresh.config_version;
+/// Nạp lại sổ từ đĩa; sổ hỏng thì giữ nguyên trạng thái cũ và trả false
+/// (fail-closed) thay vì panic làm poison mutex.
+fn reload_locked(reg: &mut Registry) -> bool {
+    let bytes = match read_bounded_file(&reg.store_path.clone(), 4 * 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let fresh = Registry::empty(&reg.store_path.clone());
+            reg.edges = fresh.edges;
+            reg.codes = fresh.codes;
+            reg.allocator = fresh.allocator;
+            reg.config_version = fresh.config_version;
+            return true;
+        }
+        Err(_) => return false,
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    match Registry::parse(&text, &reg.store_path.clone()) {
+        Ok(fresh) => {
+            reg.edges = fresh.edges;
+            reg.codes = fresh.codes;
+            reg.allocator = fresh.allocator;
+            reg.config_version = fresh.config_version;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
@@ -328,10 +542,17 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Resul
 fn handle(
     stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     registry: Arc<Mutex<Registry>>,
-    signing_seed: Arc<[u8; 32]>,
+    signing_seed: Arc<SigningSeed>,
 ) {
     let mut reader = BufReader::new(stream);
+    // Trần số lệnh trên một kết nối: chống cạn tài nguyên bằng vòng lệnh vô hạn.
+    let mut commands = 0u32;
     loop {
+        commands += 1;
+        if commands > 1000 {
+            let _ = reader.get_mut().write_all(b"ERR too-many-commands\n");
+            return;
+        }
         let line = match read_bounded_line(&mut reader, 8192) {
             Ok(Some(line)) => line,
             Ok(None) => return,
@@ -368,11 +589,15 @@ fn handle(
                 peer_fingerprint.clone(),
             ),
             ["PEERS", site, edge] => {
-                let mut reg = registry.lock().unwrap();
+                let Some(mut reg) = lock_mutex(&registry) else {
+                    // Mutex poison: fail-closed, không phục vụ trên trạng thái dở.
+                    let _ = reader.get_mut().write_all(b"ERR storage\n");
+                    return;
+                };
                 match store_lock(&reg.store_path.clone()) {
                     Err(_) => "ERR storage\n".to_string(),
+                    Ok(_lock) if !reload_locked(&mut reg) => "ERR storage\n".to_string(),
                     Ok(_lock) => {
-                        reload_locked(&mut reg);
                         let known = reg
                             .edges
                             .get(&(site.to_string(), edge.to_string()))
@@ -402,7 +627,7 @@ fn handle(
                 }
             }
             ["CONFIG", site, edge] => {
-                config_reply(&registry, site, edge, &peer_fingerprint, &signing_seed)
+                config_reply(&registry, site, edge, &peer_fingerprint, &signing_seed.0)
             }
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
@@ -420,67 +645,313 @@ fn handle(
     }
 }
 
+/// Hạt giống khoá ký cấu hình trong bộ nhớ: tự xoá (zeroize) khi drop,
+/// không để khoá riêng nằm lại trong heap sau khi tiến trình/lệnh kết thúc.
+struct SigningSeed([u8; 32]);
+
+impl Drop for SigningSeed {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            // SAFETY: ghi volatile vào bộ nhớ của chính struct này.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn signing_lock(store: &str) -> std::fs::File {
+    use fs2::FileExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts
+        .open(format!("{store}.signing.lock"))
+        .expect("open signing lock");
+    f.lock_exclusive().expect("lock signing key");
+    f
+}
+
+fn read_signing_seed_file(path: &str) -> SigningSeed {
+    let bytes = read_bounded_file(path, 1024)
+        .unwrap_or_else(|e| panic!("không đọc được khoá ký cấu hình {path}: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // File có sẵn quyền rộng hơn 0600: siết lại ngay khi nạp.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let raw = hex_decode(text.trim()).unwrap_or_else(|| panic!("khoá ký cấu hình hỏng: {path}"));
+    SigningSeed(
+        raw.try_into()
+            .unwrap_or_else(|_| panic!("khoá ký cấu hình sai độ dài: {path}")),
+    )
+}
+
+fn random_seed() -> SigningSeed {
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .expect("read /dev/urandom for signing seed");
+    SigningSeed(seed)
+}
+
 /// Khoá ký cấu hình: hạt giống 32 byte ở `<store>.signing.key`, tạo với
 /// quyền 0600 ngay từ đầu (create_new + mode), không cửa sổ umask.
 /// File có sẵn nhưng sai độ dài/hỏng: dừng ồn ào, không tự sinh khoá mới
 /// lặng lẽ (edge đang ghim khoá cũ sẽ từ chối mọi gói).
-fn load_or_create_signing_seed(store: &str) -> [u8; 32] {
+fn load_or_create_signing_seed(store: &str) -> SigningSeed {
     let path = format!("{store}.signing.key");
     // Khoá riêng cho việc tạo khoá: hai tiến trình khởi động cùng lúc
     // không giẫm nhau; bên thua đọc khoá bên thắng đã tạo.
-    let _key_lock = {
-        use fs2::FileExt;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(format!("{store}.signing.lock"))
-            .expect("open signing lock");
-        f.lock_exclusive().expect("lock signing key creation");
-        f
-    };
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // File có sẵn quyền rộng hơn 0600: siết lại ngay khi nạp.
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let raw =
-                hex_decode(text.trim()).unwrap_or_else(|| panic!("khoá ký cấu hình hỏng: {path}"));
-            raw.try_into()
-                .unwrap_or_else(|_| panic!("khoá ký cấu hình sai độ dài: {path}"))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut seed = [0u8; 32];
-            std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut seed))
-                .expect("read /dev/urandom for signing seed");
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&path).expect("create signing key file");
-            file.write_all(format!("{}\n", hex_encode(&seed)).as_bytes())
-                .expect("write signing seed");
-            file.sync_all().expect("sync signing seed");
-            drop(file);
-            let parent = std::path::Path::new(&path)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            std::fs::File::open(parent)
-                .and_then(|d| d.sync_all())
-                .expect("sync signing key directory");
-            seed
-        }
-        Err(e) => panic!("không đọc được khoá ký cấu hình {path}: {e}"),
+    let _key_lock = signing_lock(store);
+    if std::path::Path::new(&path).exists() {
+        return read_signing_seed_file(&path);
     }
+    let seed = random_seed();
+    write_new_file(
+        &path,
+        format!("{}\n", hex_encode(&seed.0)).as_bytes(),
+        0o600,
+    )
+    .expect("create signing key file");
+    seed
+}
+
+/// Audit fail-closed cho thao tác nhạy cảm qua file máy chủ: kiểm tra
+/// ghi được TRƯỚC khi thay đổi trạng thái; không ghi được thì từ chối
+/// thao tác, không làm xong rồi mất dấu vết.
+fn require_audit_writable(store: &str, operation: &str) {
+    if let Err(e) = auth::audit_writable(store) {
+        eprintln!("ERR không ghi được audit log ({e}); từ chối {operation} (fail-closed)");
+        std::process::exit(1);
+    }
+}
+
+/// Ghi audit sau thao tác nhạy cảm; lỗi ghi là thoát khác 0 và không in
+/// tuyên bố thành công (trạng thái có thể đã đổi — vận hành viên phải
+/// kiểm tra lại, không được coi là chưa làm).
+fn audit_checked_or_exit(store: &str, event: &str, target: &str) {
+    if let Err(e) = auth::append_audit_checked(store, event, "server-file", target, "ok") {
+        eprintln!(
+            "ERR thao tác đã áp nhưng không ghi được audit log ({e}); kiểm tra trạng thái trước khi chạy lại"
+        );
+        std::process::exit(1);
+    }
+}
+
+/// Xoá hẳn file khoá dự phòng `.prev`: ghi đè số 0 rồi xoá + sync thư
+/// mục (không tuyên bố xoá an toàn tuyệt đối trên mọi loại đĩa). Trả
+/// lỗi thật để người gọi fail-closed; kể cả khi ghi đè lỗi vẫn cố xoá
+/// tên file để khoá cũ không còn đường rollback.
+fn purge_prev_file(prev_path: &str) -> std::io::Result<()> {
+    if !std::path::Path::new(prev_path).exists() {
+        return Ok(());
+    }
+    let len = std::fs::metadata(prev_path).map(|m| m.len()).unwrap_or(65);
+    let overwrite = write_atomic_secret(prev_path, &vec![b'0'; len as usize]);
+    let remove = std::fs::remove_file(prev_path);
+    let sync = sync_parent_dir(prev_path);
+    overwrite.and(remove).and(sync)
+}
+
+/// Xoay/thu hồi khoá ký cấu hình (lab, cần khởi động lại controller để
+/// dùng khoá mới vì tiến trình đang chạy giữ khoá cũ trong bộ nhớ):
+/// - rotate: giữ khoá cũ ở `<store>.signing.key.prev` (0600) để rollback
+///   được cho tới khi mọi edge đã nhận khoá mới rồi purge.
+/// - revoke (nghi lộ khoá cũ): KHÔNG giữ khoá cũ, tuyên bố ghi kind
+///   revoke-old để edge thu hồi hẳn khoá cũ kể cả cho rollback. Nếu còn
+///   `.prev` từ lần rotate trước, revoke PURGE luôn `.prev` trong cùng
+///   giao dịch (chọn purge tự động thay vì từ chối chờ purge thủ công:
+///   khi khoá đang nghi lộ, chặn revoke kéo dài cửa sổ khoá lộ còn
+///   active; purge xong rollback-signing-key không còn đường hồi sinh
+///   khoá trước đó). Purge lỗi thì abort trước khi cài khoá mới.
+///   Cả hai đều phát tuyên bố xoay khoá do khoá CŨ ký ở
+///   `<store>.signing-rotation.txt` để chuyển cho edge qua kênh tin cậy;
+///   edge chỉ nhận khoá mới khi tuyên bố này khớp khoá đang active.
+fn rotate_signing_key(store: &str, revoke_old: bool) {
+    let path = format!("{store}.signing.key");
+    let prev_path = format!("{store}.signing.key.prev");
+    let _key_lock = signing_lock(store);
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("ERR chưa có khoá ký để xoay; chạy controller hoặc signing-pubkey trước");
+        std::process::exit(1);
+    }
+    if !revoke_old && std::path::Path::new(&prev_path).exists() {
+        eprintln!(
+            "ERR còn khoá cũ dự phòng (.prev): rollback-signing-key hoặc purge-previous-signing-key trước khi xoay tiếp"
+        );
+        std::process::exit(1);
+    }
+    require_audit_writable(
+        store,
+        if revoke_old {
+            "thu hồi khoá ký"
+        } else {
+            "xoay khoá ký"
+        },
+    );
+    let old_seed = read_signing_seed_file(&path);
+    let old_pub = signing_public_key_hex(&old_seed.0);
+    let new_seed = random_seed();
+    let new_pub = signing_public_key_hex(&new_seed.0);
+    let kind = if revoke_old { "revoke-old" } else { "rotate" };
+    let statement = rotation_statement(&old_pub, &new_pub, kind);
+    let signature = sign_bytes(&old_seed.0, statement.as_bytes());
+    let rotation_text = format!(
+        "sdwanlite-signing-rotation-v1\nold {old_pub}\nnew {new_pub}\nkind {kind}\nSIGNATURE {signature}\n"
+    );
+    // Revoke khi còn .prev: purge .prev TRƯỚC khi cài khoá mới, dưới
+    // cùng signing_lock. Purge lỗi = abort, khoá hiện tại chưa đổi;
+    // chạy lại revoke sau khi xử lý lỗi đĩa. Sau bước này không còn
+    // đường rollback về khoá trước lần rotate.
+    if revoke_old {
+        if let Err(e) = purge_prev_file(&prev_path) {
+            eprintln!(
+                "ERR không xoá được khoá dự phòng (.prev) khi thu hồi: {e}; chưa cài khoá mới, xử lý lỗi rồi chạy lại revoke-signing-key"
+            );
+            std::process::exit(1);
+        }
+    }
+    // Ghi tuyên bố trước, rồi mới thay khoá: crash giữa chừng vẫn còn
+    // đường chuyển khoá mới cho edge hoặc quay lại khoá cũ.
+    write_atomic_secret(
+        &format!("{store}.signing-rotation.txt"),
+        rotation_text.as_bytes(),
+    )
+    .expect("write rotation statement");
+    if !revoke_old {
+        write_new_file(
+            &prev_path,
+            format!("{}\n", hex_encode(&old_seed.0)).as_bytes(),
+            0o600,
+        )
+        .expect("archive previous signing key");
+    }
+    write_atomic_secret(&path, format!("{}\n", hex_encode(&new_seed.0)).as_bytes())
+        .expect("install new signing key");
+    audit_checked_or_exit(
+        store,
+        if revoke_old {
+            "signing_key_revoke"
+        } else {
+            "signing_key_rotate"
+        },
+        "-",
+    );
+    println!("old-pubkey {old_pub}");
+    println!("new-pubkey {new_pub}");
+    println!("rotation-file {store}.signing-rotation.txt");
+    println!(
+        "Buoc tiep: khoi dong lai controller de dung khoa moi; chuyen file tuyen bo cho tung edge (trust-rotate) qua kenh tin cay."
+    );
+    if revoke_old {
+        println!(
+            "Khoa cu da bi thu hoi, ban du phong .prev (neu co) da bi xoa; rollback khoa ky khong con duong hoi sinh khoa truoc. Edge se tu choi moi goi ky bang khoa cu."
+        );
+    } else {
+        println!(
+            "Khoa cu du phong o {prev_path} de rollback; khi moi edge da nhan khoa moi, chay purge-previous-signing-key."
+        );
+    }
+}
+
+/// Rollback xoay khoá: đổi khoá hiện tại với bản dự phòng .prev.
+/// Chỉ dùng khi khoá cũ chưa bị thu hồi/nghi lộ.
+fn rollback_signing_key(store: &str) {
+    let path = format!("{store}.signing.key");
+    let prev_path = format!("{store}.signing.key.prev");
+    let _key_lock = signing_lock(store);
+    if !std::path::Path::new(&prev_path).exists() {
+        eprintln!("ERR không có khoá dự phòng để rollback");
+        std::process::exit(1);
+    }
+    require_audit_writable(store, "rollback khoá ký");
+    let current = read_signing_seed_file(&path);
+    let previous = read_signing_seed_file(&prev_path);
+    write_atomic_secret(&path, format!("{}\n", hex_encode(&previous.0)).as_bytes())
+        .expect("restore previous signing key");
+    write_atomic_secret(
+        &prev_path,
+        format!("{}\n", hex_encode(&current.0)).as_bytes(),
+    )
+    .expect("archive rolled-back signing key");
+    audit_checked_or_exit(store, "signing_key_rollback", "-");
+    println!("config-pubkey {}", signing_public_key_hex(&previous.0));
+    println!("Da rollback khoa ky; khoi dong lai controller de dung khoa nay.");
+}
+
+/// Xoá hẳn khoá dự phòng sau khi mọi edge đã nhận khoá mới: ghi đè số 0
+/// rồi xoá file (không tuyên bố xoá an toàn tuyệt đối trên mọi loại đĩa).
+fn purge_previous_signing_key(store: &str) {
+    let prev_path = format!("{store}.signing.key.prev");
+    let _key_lock = signing_lock(store);
+    if !std::path::Path::new(&prev_path).exists() {
+        eprintln!("ERR không có khoá dự phòng để xoá");
+        std::process::exit(1);
+    }
+    require_audit_writable(store, "xoá khoá dự phòng");
+    if let Err(e) = purge_prev_file(&prev_path) {
+        eprintln!("ERR không xoá được khoá dự phòng: {e}");
+        std::process::exit(1);
+    }
+    audit_checked_or_exit(store, "signing_key_purge_prev", "-");
+    println!("Da xoa khoa ky du phong.");
+}
+
+/// Khôi phục khi mất admin duy nhất, qua truy cập file máy chủ (chứng
+/// minh quyền sở hữu máy chủ): đặt lại mật khẩu cho một tài khoản thành
+/// admin, hoặc tạo admin mới nếu chưa có. Mật khẩu đọc từ biến môi trường
+/// SDWAN_RECOVERY_PASSWORD, không qua argv. Ghi audit; phải khởi động lại
+/// console để huỷ mọi phiên đang sống.
+fn recover_admin(store: &str, username: &str) {
+    if !auth::valid_username(username) {
+        eprintln!("ERR tên đăng nhập không hợp lệ");
+        std::process::exit(2);
+    }
+    let password = std::env::var("SDWAN_RECOVERY_PASSWORD").unwrap_or_else(|_| {
+        eprintln!("thiếu SDWAN_RECOVERY_PASSWORD");
+        std::process::exit(2);
+    });
+    if !auth::valid_password(&password) {
+        eprintln!("ERR mật khẩu cần từ 10 đến 128 ký tự");
+        std::process::exit(2);
+    }
+    let phc = auth::hash_password(&password).unwrap_or_else(|e| {
+        eprintln!("ERR {e}");
+        std::process::exit(1);
+    });
+    let _lock = auth::accounts_lock(store).expect("lock accounts for recovery");
+    let mut accounts = auth::load_accounts(store).unwrap_or_else(|e| {
+        eprintln!("ERR {e}");
+        std::process::exit(1);
+    });
+    require_audit_writable(store, "khôi phục admin");
+    match accounts
+        .iter_mut()
+        .find(|a| a.username.eq_ignore_ascii_case(username))
+    {
+        Some(account) => {
+            account.role = auth::Role::Admin;
+            account.phc = phc;
+        }
+        None => accounts.push(auth::Account {
+            username: username.to_string(),
+            role: auth::Role::Admin,
+            phc,
+            created_unix: auth::now_unix(),
+        }),
+    }
+    auth::save_accounts(store, &accounts).expect("save recovered admin");
+    audit_checked_or_exit(store, "admin_recovery", username);
+    println!("OK admin {username} da duoc khoi phuc qua truy cap file may chu.");
+    println!(
+        "Khoi dong lai console de huy moi phien dang nhap cu, roi dang nhap bang mat khau moi."
+    );
 }
 
 fn config_reply(
@@ -490,12 +961,16 @@ fn config_reply(
     peer_fingerprint: &Option<String>,
     signing_seed: &[u8; 32],
 ) -> String {
-    let mut reg = registry.lock().unwrap();
+    let Some(mut reg) = lock_mutex(registry) else {
+        return "ERR storage\n".to_string();
+    };
     let _lock = match store_lock(&reg.store_path.clone()) {
         Ok(lock) => lock,
         Err(_) => return "ERR storage\n".to_string(),
     };
-    reload_locked(&mut reg);
+    if !reload_locked(&mut reg) {
+        return "ERR storage\n".to_string();
+    }
     let known = reg
         .edges
         .get(&(site.to_string(), edge.to_string()))
@@ -511,7 +986,7 @@ fn config_reply(
     };
     reg.config_version = next_version;
     if reg.save().is_err() {
-        reload_locked(&mut reg);
+        let _ = reload_locked(&mut reg);
         return "ERR storage\n".to_string();
     }
     let mut lines = vec![
@@ -562,47 +1037,86 @@ fn enroll_reply(
         return "ERR invalid-public-key\n".to_string();
     }
     if let Some(ep) = &endpoint {
-        let valid_ep = ep
-            .rsplit_once(':')
-            .map(|(host, port)| {
-                !host.is_empty() && port.parse::<u16>().map(|v| v > 0).unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if !valid_ep {
+        if !valid_endpoint(ep) {
             return "ERR invalid-endpoint\n".to_string();
         }
     }
-    let mut reg = registry.lock().unwrap();
+    if cert_fingerprint.is_none() {
+        // mTLS bắt buộc: không có vân tay chứng chỉ thì không đăng ký,
+        // tránh tạo danh tính không xác thực được về sau.
+        return "ERR not-authenticated\n".to_string();
+    }
+    let Some(mut reg) = lock_mutex(registry) else {
+        return "ERR storage\n".to_string();
+    };
     let _lock = match store_lock(&reg.store_path.clone()) {
         Ok(lock) => lock,
         Err(_) => return "ERR storage\n".to_string(),
     };
-    reload_locked(&mut reg);
+    if !reload_locked(&mut reg) {
+        return "ERR storage\n".to_string();
+    }
+    // Chống dò mã đăng ký: 10 lần sai cho cùng site/edge thì khoá 300 giây.
+    let failure_key = format!("{site}|{edge}");
+    let now = now_unix();
+    if let Some((count, locked_until)) = reg.enroll_failures.get(&failure_key) {
+        if *count >= 10 && *locked_until > now {
+            return "ERR too-many-attempts\n".to_string();
+        }
+    }
     // Kiểm tra mã tồn tại trước, chỉ tiêu huỷ sau khi enroll thành công
     // trong bộ nhớ và ghi bền được; thất bại ở bất kỳ bước nào mã còn nguyên.
+    // Đăng ký lại/đổi danh tính cũng bắt buộc mã MỚI này: không có mã thì
+    // khoá/vân tay cũ không bị ghi đè.
     let hash = sha256_hex(code.as_bytes());
     let code_ok = reg.codes.iter().any(|c| {
         c.site == site
             && c.edge == edge
-            && c.expires_unix >= now_unix()
+            && c.expires_unix >= now
             && constant_time_eq(&c.code_hash_hex, &hash)
     });
     if !code_ok {
+        if reg.enroll_failures.len() > 4096 {
+            reg.enroll_failures.retain(|_, (_, until)| *until > now);
+        }
+        let entry = reg.enroll_failures.entry(failure_key).or_insert((0, 0));
+        entry.0 += 1;
+        if entry.0 >= 10 {
+            entry.1 = now + 300;
+        }
         return "ERR invalid-or-expired-code\n".to_string();
     }
     match reg.enroll(site, edge, public_key, endpoint, cert_fingerprint) {
-        Ok(ip) => {
+        Ok((ip, identity_changed, is_new)) => {
             reg.consume_code(site, edge, code);
             match reg.save() {
-                Ok(()) => format!("OK {ip}\n"),
+                Ok(()) => {
+                    reg.enroll_failures.remove(&failure_key);
+                    let store_path = reg.store_path.clone();
+                    drop(reg);
+                    auth::append_audit(
+                        &store_path,
+                        "edge_enroll",
+                        site,
+                        edge,
+                        if is_new {
+                            "new"
+                        } else if identity_changed {
+                            "identity-changed"
+                        } else {
+                            "re-enroll"
+                        },
+                    );
+                    format!("OK {ip}\n")
+                }
                 Err(_) => {
-                    reload_locked(&mut reg);
+                    let _ = reload_locked(&mut reg);
                     "ERR storage\n".to_string()
                 }
             }
         }
         Err(e) => {
-            reload_locked(&mut reg);
+            let _ = reload_locked(&mut reg);
             format!("{e}\n")
         }
     }
@@ -667,28 +1181,69 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
     }
 }
 
-fn load_or_create_cert(store: &str) -> (Vec<u8>, Vec<u8>) {
-    let cert_path = format!("{store}.cert.der");
-    let key_path = format!("{store}.key.der");
-    match (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-        (Ok(cert), Ok(key)) => return (cert, key),
-        (Err(_), Err(_)) => {}
+/// Nạp hoặc tạo cặp chứng chỉ/khoá tự ký. Khoá riêng tạo mới quyền 0600
+/// ngay từ đầu (create_new, không cửa sổ umask, không theo symlink);
+/// chứng chỉ 0644. Chỉ còn một nửa cặp = dừng ồn ào, không đổi danh tính
+/// lặng lẽ. Khoá có sẵn quyền rộng hơn 0600 bị siết lại khi nạp.
+fn load_or_create_cert_pair(
+    cert_path: &str,
+    key_path: &str,
+    sans: Vec<String>,
+    label: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    match (
+        read_bounded_file(cert_path, 64 * 1024),
+        read_bounded_file(key_path, 64 * 1024),
+    ) {
+        (Ok(cert), Ok(key)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            return (cert, key);
+        }
+        (Err(e1), Err(e2))
+            if e1.kind() == std::io::ErrorKind::NotFound
+                && e2.kind() == std::io::ErrorKind::NotFound => {}
         _ => panic!(
-            "chỉ còn một nửa cặp chứng chỉ/khoá controller — dừng để tránh đổi danh tính lặng lẽ"
+            "chỉ còn một nửa cặp chứng chỉ/khoá {label} — dừng để tránh đổi danh tính lặng lẽ"
         ),
     }
-    let certified = rcgen::generate_simple_self_signed(vec!["sdwan-controller".to_string()])
-        .expect("generate controller certificate");
+    let certified =
+        rcgen::generate_simple_self_signed(sans).expect("generate self-signed certificate");
     let cert_der = certified.cert.der().to_vec();
     let key_der = certified.key_pair.serialize_der();
-    std::fs::write(&cert_path, &cert_der).expect("write cert");
-    std::fs::write(&key_path, &key_der).expect("write key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Khoá trước chứng chỉ: crash giữa chừng để lại nửa cặp và lần sau
+    // dừng ồn ào thay vì dùng chứng chỉ không khớp khoá.
+    write_new_file(key_path, &key_der, 0o600).expect("write private key 0600");
+    write_new_file(cert_path, &cert_der, 0o644).expect("write certificate");
     (cert_der, key_der)
+}
+
+fn load_or_create_cert(store: &str) -> (Vec<u8>, Vec<u8>) {
+    load_or_create_cert_pair(
+        &format!("{store}.cert.der"),
+        &format!("{store}.key.der"),
+        vec!["sdwan-controller".to_string()],
+        "controller",
+    )
+}
+
+/// Chứng chỉ console TLS riêng (không dùng chung khoá kênh điều khiển):
+/// SAN localhost/127.0.0.1/::1 cho truy cập cục bộ; vân tay in ra để
+/// người dùng ghim/so khớp khi trình duyệt cảnh báo chứng chỉ tự ký.
+fn load_or_create_console_cert(store: &str) -> (Vec<u8>, Vec<u8>) {
+    load_or_create_cert_pair(
+        &format!("{store}.console.cert.der"),
+        &format!("{store}.console.key.der"),
+        vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ],
+        "console",
+    )
 }
 
 fn issue_code(store: &str, site: &str, edge: &str) {
@@ -723,12 +1278,13 @@ fn issue_code(store: &str, site: &str, edge: &str) {
 }
 
 // ---- Console lab có đăng nhập/phân quyền --------------------------------
-// HTTP tối giản bằng std, không thêm dependency HTTP. Mọi API dữ liệu yêu
-// cầu phiên đăng nhập; thao tác ghi yêu cầu thêm CSRF token và quyền phù
-// hợp kiểm tra phía máy chủ (xem auth.rs). Console nghe HTTP trên
-// localhost cho lab: chưa có TLS tích hợp, muốn phơi ra mạng phải đặt sau
-// reverse proxy TLS (cookie khi đó mang thêm Secure) — không tuyên bố an
-// toàn khi mở thẳng ra Internet.
+// HTTP tối giản bằng std trên TLS tích hợp (rustls, chứng chỉ tự sinh
+// riêng cho console, vân tay in ra để người dùng so khớp/ghim) hoặc HTTP
+// rõ chỉ loopback khi chọn --http. Mọi API dữ liệu yêu cầu phiên đăng
+// nhập; thao tác ghi yêu cầu thêm CSRF token và quyền phù hợp kiểm tra
+// phía máy chủ (xem auth.rs). Chứng chỉ tự ký không phải niềm tin mặc
+// định của trình duyệt và không tuyên bố an toàn khi mở thẳng ra
+// Internet: người dùng phải so khớp vân tay qua kênh tin cậy.
 
 const CONSOLE_HTML: &str = include_str!("console.html");
 const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
@@ -756,40 +1312,29 @@ fn json_escape(text: &str) -> String {
 /// overlay và phiên bản cấu hình — không khoá công khai, không vân tay chứng
 /// chỉ, không mã đăng ký (kể cả dạng băm). Sổ chưa có (None) = chưa site thật.
 fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
-    let mut edges = Vec::new();
-    let mut config_version: u64 = 0;
-    if let Some(text) = store_text {
-        let mut section = "edges";
-        for (idx, line) in text.lines().enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            match line {
-                "#codes" => section = "codes",
-                "#config-version" => section = "version",
-                _ => match section {
-                    "edges" => {
-                        let f: Vec<&str> = line.split('\t').collect();
-                        if f.len() != 5 && f.len() != 6 {
-                            return Err(format!("sổ đăng ký hỏng dòng {}", idx + 1));
-                        }
-                        edges.push(format!(
-                            "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\"}}",
-                            json_escape(f[0]),
-                            json_escape(f[1]),
-                            json_escape(f[3])
-                        ));
-                    }
-                    "version" => {
-                        config_version = line
-                            .parse::<u64>()
-                            .map_err(|_| format!("sổ đăng ký hỏng dòng {}", idx + 1))?;
-                    }
-                    _ => {}
-                },
-            }
+    // Dùng chung phân tích + validate ngữ nghĩa của sổ đăng ký: sổ hỏng
+    // hoặc chứa giá trị không chuẩn thì báo lỗi, không xuất ra console.
+    // Chỉ xuất site/edge/địa chỉ overlay và phiên bản cấu hình — không
+    // khoá công khai, vân tay, endpoint hay mã đăng ký (kể cả dạng băm).
+    let (edges, config_version) = match store_text {
+        None => (Vec::new(), 0),
+        Some(text) => {
+            let reg = Registry::parse(text, "")?;
+            let edges = reg
+                .edges
+                .values()
+                .map(|rec| {
+                    format!(
+                        "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\"}}",
+                        json_escape(&rec.site),
+                        json_escape(&rec.edge),
+                        json_escape(&rec.overlay_ip)
+                    )
+                })
+                .collect::<Vec<_>>();
+            (edges, reg.config_version)
         }
-    }
+    };
     Ok(format!(
         "{{\"version\":\"{}\",\"config_version\":{},\"edges\":[{}]}}",
         env!("CARGO_PKG_VERSION"),
@@ -993,8 +1538,8 @@ fn read_console_body<R: Read>(
 
 /// Mọi phản hồi console — kể cả lỗi — đều đi qua đây để luôn đủ header bảo
 /// mật như đường chính.
-fn write_console_response(
-    stream: &mut TcpStream,
+fn write_console_response<W: Write>(
+    stream: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -1088,17 +1633,25 @@ fn origin_matches_host(origin: Option<&str>, host: Option<&str>) -> bool {
 struct ConsoleCtx {
     store: String,
     auth: Mutex<auth::AuthState>,
+    /// Console đang phục vụ qua TLS tích hợp: cookie luôn mang Secure.
+    tls: bool,
     /// Ép cookie Secure (khi đặt console sau reverse proxy TLS).
     secure_cookie_env: bool,
+    /// Chỉ tin X-Forwarded-Proto khi vận hành viên bật rõ ràng
+    /// (SDWAN_CONSOLE_TRUST_PROXY=1) vì console thật sự nằm sau reverse
+    /// proxy; mặc định header này do client tự gửi nên không tin.
+    trust_proxy: bool,
 }
 
 impl ConsoleCtx {
     fn secure_cookie(&self, head: &ConsoleHead) -> bool {
-        self.secure_cookie_env
-            || head
-                .header("x-forwarded-proto")
-                .map(|v| v.eq_ignore_ascii_case("https"))
-                .unwrap_or(false)
+        self.tls
+            || self.secure_cookie_env
+            || (self.trust_proxy
+                && head
+                    .header("x-forwarded-proto")
+                    .map(|v| v.eq_ignore_ascii_case("https"))
+                    .unwrap_or(false))
     }
 
     fn session_token(&self, head: &ConsoleHead) -> Option<String> {
@@ -1113,7 +1666,13 @@ impl ConsoleCtx {
             return Ok(None);
         };
         let username = {
-            let mut state = self.auth.lock().unwrap();
+            let Some(mut state) = lock_mutex(&self.auth) else {
+                return Err(error_reply(
+                    500,
+                    "storage",
+                    "Hệ thống đang bận. Vui lòng thử lại.",
+                ));
+            };
             state.session_username(&tok)
         };
         let Some(username) = username else {
@@ -1153,7 +1712,13 @@ impl ConsoleCtx {
             let tok = self.session_token(head).unwrap_or_default();
             let sent = head.header("x-csrf-token").unwrap_or("");
             let ok = {
-                let state = self.auth.lock().unwrap();
+                let Some(state) = lock_mutex(&self.auth) else {
+                    return Err(error_reply(
+                        500,
+                        "storage",
+                        "Hệ thống đang bận. Vui lòng thử lại.",
+                    ));
+                };
                 state.check_csrf(&tok, sent)
             };
             if !ok {
@@ -1168,11 +1733,13 @@ impl ConsoleCtx {
     }
 
     fn start_session_reply(&self, head: &ConsoleHead, account: &auth::Account) -> ConsoleReply {
-        let (tok, csrf) = {
-            let mut state = self.auth.lock().unwrap();
-            state.create_session(&account.username)
+        let (tok, csrf, ttl) = {
+            let Some(mut state) = lock_mutex(&self.auth) else {
+                return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+            };
+            let pair = state.create_session(&account.username);
+            (pair.0, pair.1, state.session_ttl_secs)
         };
-        let ttl = self.auth.lock().unwrap().session_ttl_secs;
         let (status, content_type, body, _) = json_reply(
             200,
             format!(
@@ -1273,7 +1840,13 @@ fn console_dispatch(
                     // nên không trả lại được token cũ).
                     let tok = ctx.session_token(head).unwrap_or_default();
                     let csrf = {
-                        let mut state = ctx.auth.lock().unwrap();
+                        let Some(mut state) = lock_mutex(&ctx.auth) else {
+                            return error_reply(
+                                500,
+                                "storage",
+                                "Hệ thống đang bận. Vui lòng thử lại.",
+                            );
+                        };
                         state.rotate_csrf(&tok)
                     };
                     match csrf {
@@ -1411,7 +1984,9 @@ fn console_dispatch(
                 );
             }
             let code_ok = {
-                let state = ctx.auth.lock().unwrap();
+                let Some(state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.check_setup_code(&code)
             };
             if !code_ok {
@@ -1432,7 +2007,9 @@ fn console_dispatch(
                 return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
             }
             {
-                let mut state = ctx.auth.lock().unwrap();
+                let Some(mut state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.clear_setup_code();
             }
             auth::append_audit(&ctx.store, "setup_admin", &username, &username, "ok");
@@ -1448,7 +2025,9 @@ fn console_dispatch(
                 _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
             };
             {
-                let state = ctx.auth.lock().unwrap();
+                let Some(state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 if state.is_locked(&username, source_ip) {
                     drop(state);
                     auth::append_audit(&ctx.store, "login_locked", &username, "-", "rejected");
@@ -1476,13 +2055,24 @@ fn console_dispatch(
             // phản hồi và câu lỗi giống hệt sai mật khẩu.
             let phc = match &account {
                 Some(a) => a.phc.clone(),
-                None => ctx.auth.lock().unwrap().dummy_phc.clone(),
+                None => match lock_mutex(&ctx.auth) {
+                    Some(state) => state.dummy_phc.clone(),
+                    None => {
+                        return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.")
+                    }
+                },
             };
             let password_ok = auth::verify_password(&pw, &phc);
             match account {
                 Some(account) if password_ok => {
                     {
-                        let mut state = ctx.auth.lock().unwrap();
+                        let Some(mut state) = lock_mutex(&ctx.auth) else {
+                            return error_reply(
+                                500,
+                                "storage",
+                                "Hệ thống đang bận. Vui lòng thử lại.",
+                            );
+                        };
                         state.clear_failures(&username, source_ip);
                     }
                     auth::append_audit(&ctx.store, "login_ok", &account.username, "-", "ok");
@@ -1490,7 +2080,13 @@ fn console_dispatch(
                 }
                 _ => {
                     let locked_now = {
-                        let mut state = ctx.auth.lock().unwrap();
+                        let Some(mut state) = lock_mutex(&ctx.auth) else {
+                            return error_reply(
+                                500,
+                                "storage",
+                                "Hệ thống đang bận. Vui lòng thử lại.",
+                            );
+                        };
                         state.record_failure(&username, source_ip)
                     };
                     auth::append_audit(
@@ -1514,7 +2110,9 @@ fn console_dispatch(
                 Err(reply) => return reply,
             };
             if let Some(tok) = ctx.session_token(head) {
-                let mut state = ctx.auth.lock().unwrap();
+                let Some(mut state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.destroy_session(&tok);
             }
             auth::append_audit(&ctx.store, "logout", &account.username, "-", "ok");
@@ -1550,7 +2148,9 @@ fn console_dispatch(
                 );
             }
             {
-                let state = ctx.auth.lock().unwrap();
+                let Some(state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 if state.is_locked(&account.username, source_ip) {
                     return error_reply(
                         429,
@@ -1561,7 +2161,9 @@ fn console_dispatch(
             }
             if !auth::verify_password(&current_pw, &account.phc) {
                 {
-                    let mut state = ctx.auth.lock().unwrap();
+                    let Some(mut state) = lock_mutex(&ctx.auth) else {
+                        return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                    };
                     state.record_failure(&account.username, source_ip);
                 }
                 auth::append_audit(
@@ -1612,7 +2214,9 @@ fn console_dispatch(
                 return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
             }
             {
-                let mut state = ctx.auth.lock().unwrap();
+                let Some(mut state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.destroy_user_sessions(&account.username);
                 state.clear_failures(&account.username, source_ip);
             }
@@ -1813,7 +2417,9 @@ fn console_dispatch(
                 return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
             }
             {
-                let mut state = ctx.auth.lock().unwrap();
+                let Some(mut state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.destroy_user_sessions(&target_name);
             }
             auth::append_audit(
@@ -1883,7 +2489,9 @@ fn console_dispatch(
                 return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
             }
             {
-                let mut state = ctx.auth.lock().unwrap();
+                let Some(mut state) = lock_mutex(&ctx.auth) else {
+                    return error_reply(500, "storage", "Hệ thống đang bận. Vui lòng thử lại.");
+                };
                 state.destroy_user_sessions(&removed.username);
             }
             auth::append_audit(
@@ -1922,26 +2530,23 @@ fn console_dispatch(
     }
 }
 
-fn handle_console(mut stream: TcpStream, ctx: Arc<ConsoleCtx>, bind_loopback: bool) {
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    let source_ip = stream
-        .peer_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "-".to_string());
-    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu + thân request.
+/// Xử lý một kết nối console (HTTP loopback hoặc TLS tích hợp dùng chung
+/// toàn bộ kiểm tra auth/CSRF/trần kích thước/deadline).
+fn handle_console<S: Read + Write>(
+    mut stream: S,
+    timeout_handle: TcpStream,
+    source_ip: String,
+    ctx: Arc<ConsoleCtx>,
+    bind_loopback: bool,
+) {
+    let _ = timeout_handle.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu + thân request
+    // (kể cả bắt tay TLS đã diễn ra trước đó với timeout socket riêng).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut reader = match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    };
-    let timeout_handle = match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    };
     let mut set_timeout = |remaining: std::time::Duration| {
         let _ = timeout_handle.set_read_timeout(Some(remaining));
     };
-    let (head, rest) = match read_console_head(&mut reader, deadline, &mut set_timeout) {
+    let (head, rest) = match read_console_head(&mut stream, deadline, &mut set_timeout) {
         Ok(Some(pair)) => pair,
         Ok(None) => return,
         Err(status) => {
@@ -1990,7 +2595,7 @@ fn handle_console(mut stream: TcpStream, ctx: Arc<ConsoleCtx>, bind_loopback: bo
         write_console_response(&mut stream, status, content_type, &body, &extra);
         return;
     }
-    let body = match read_console_body(&mut reader, rest, content_len, deadline, &mut set_timeout) {
+    let body = match read_console_body(&mut stream, rest, content_len, deadline, &mut set_timeout) {
         Ok(body) => body,
         Err(status) => {
             let text: &[u8] = if status == 408 {
@@ -2040,41 +2645,79 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn run_console(store: &str, addr: &str) {
+/// Console mặc định TLS tích hợp (chứng chỉ tự sinh riêng, vân tay in ra
+/// để người dùng so khớp/ghim khi trình duyệt cảnh báo). HTTP rõ chỉ được
+/// nghe loopback khi vận hành viên chọn rõ `--http` (lab cục bộ); nghe
+/// ngoài loopback qua HTTP bị từ chối khởi động, không chỉ cảnh báo.
+#[allow(deprecated)] // ring provider: chưa dùng hậu lượng tử ở giai đoạn lab
+fn run_console(store: &str, addr: &str, use_tls: bool) {
+    let socket_addr: std::net::SocketAddr = addr.parse().unwrap_or_else(|_| {
+        eprintln!("ERR địa chỉ console không hợp lệ: {addr}");
+        std::process::exit(2);
+    });
+    if !use_tls && !socket_addr.ip().is_loopback() {
+        eprintln!(
+            "ERR console HTTP chi duoc nghe loopback; dung TLS mac dinh hoac dat sau reverse proxy TLS"
+        );
+        std::process::exit(2);
+    }
     let accounts = auth::load_accounts(store)
         .unwrap_or_else(|e| panic!("không nạp được tài khoản console: {e}"));
     // Tuỳ chọn vận hành (lab có thể rút ngắn để kiểm chứng hết hạn/khoá):
     // SDWAN_SESSION_TTL_SECS, SDWAN_LOCK_THRESHOLD, SDWAN_LOCK_SECS,
-    // SDWAN_CONSOLE_SECURE_COOKIE=1 khi đặt sau reverse proxy TLS.
+    // SDWAN_CONSOLE_SECURE_COOKIE=1 / SDWAN_CONSOLE_TRUST_PROXY=1 khi đặt
+    // sau reverse proxy TLS thật.
     let (state, setup_code) = auth::AuthState::new(
         !accounts.is_empty(),
         env_u64("SDWAN_SESSION_TTL_SECS", auth::DEFAULT_SESSION_TTL_SECS),
         env_u64("SDWAN_LOCK_THRESHOLD", auth::DEFAULT_LOCK_THRESHOLD as u64) as u32,
         env_u64("SDWAN_LOCK_SECS", auth::DEFAULT_LOCK_SECS),
     );
-    let listener = TcpListener::bind(addr).expect("bind console");
-    let loopback = listener
-        .local_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
+    let tls_config = if use_tls {
+        let (cert_der, key_der) = load_or_create_console_cert(store);
+        let fingerprint = sha256_hex(&cert_der);
+        println!("console-cert-sha256 {fingerprint}");
+        println!(
+            "Chung chi console la chung chi tu ky: trinh duyet se canh bao. Chi tiep tuc khi van tay SHA-256 trong chi tiet chung chi khop dung dong console-cert-sha256 o tren; khong khop thi dung lai."
+        );
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .expect("console tls server config");
+        Some(Arc::new(config))
+    } else {
+        None
+    };
+    let listener = TcpListener::bind(socket_addr).expect("bind console");
+    let loopback = socket_addr.ip().is_loopback();
     println!(
-        "SDWANLITE console {} (co dang nhap/phan quyen, lab) http://{addr}/",
-        env!("CARGO_PKG_VERSION")
+        "SDWANLITE console {} (co dang nhap/phan quyen, lab) {}://{addr}/",
+        env!("CARGO_PKG_VERSION"),
+        if use_tls { "https" } else { "http" }
     );
+    if !use_tls {
+        println!("HTTP chi nghe loopback cho lab cuc bo; dung TLS mac dinh khi mo ra mang.");
+    }
     if let Some(code) = setup_code {
         println!("CHUA CO TAI KHOAN QUAN TRI.");
         println!("Ma thiet lap mot lan (het han sau 60 phut): {code}");
         println!("Mo console, nhap ma nay de tao tai khoan quan tri dau tien. Khong chia se ma.");
     }
-    if !loopback {
-        eprintln!(
-            "CANH BAO: console dang nghe ngoai localhost ({addr}) qua HTTP chua ma hoa — chi dung lab, hoac dat sau reverse proxy TLS"
-        );
-    }
     let ctx = Arc::new(ConsoleCtx {
         store: store.to_string(),
         auth: Mutex::new(state),
+        tls: use_tls,
         secure_cookie_env: std::env::var("SDWAN_CONSOLE_SECURE_COOKIE")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+        trust_proxy: std::env::var("SDWAN_CONSOLE_TRUST_PROXY")
             .map(|v| v == "1")
             .unwrap_or(false),
     });
@@ -2089,8 +2732,34 @@ fn run_console(store: &str, addr: &str) {
                 active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let active_done = Arc::clone(&active);
                 let ctx = Arc::clone(&ctx);
+                let tls_config = tls_config.clone();
                 std::thread::spawn(move || {
-                    handle_console(tcp, ctx, loopback);
+                    let source_ip = tcp
+                        .peer_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_else(|_| "-".to_string());
+                    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                    match tls_config {
+                        Some(config) => {
+                            if let Ok(timeout_handle) = tcp.try_clone() {
+                                if let Ok(conn) = rustls::ServerConnection::new(config) {
+                                    handle_console(
+                                        rustls::StreamOwned::new(conn, tcp),
+                                        timeout_handle,
+                                        source_ip,
+                                        ctx,
+                                        loopback,
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            if let Ok(timeout_handle) = tcp.try_clone() {
+                                handle_console(tcp, timeout_handle, source_ip, ctx, loopback);
+                            }
+                        }
+                    }
                     active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
             }
@@ -2118,18 +2787,67 @@ fn main() {
         };
         println!(
             "{}",
-            signing_public_key_hex(&load_or_create_signing_seed(store))
+            signing_public_key_hex(&load_or_create_signing_seed(store).0)
         );
         return;
     }
+    // Lệnh vận hành qua truy cập file máy chủ: xoay/thu hồi/rollback khoá
+    // ký, khôi phục admin. Không lệnh nào nhận secret qua argv.
+    match args.get(1).map(String::as_str) {
+        Some(
+            cmd @ ("rotate-signing-key"
+            | "revoke-signing-key"
+            | "rollback-signing-key"
+            | "purge-previous-signing-key"),
+        ) => {
+            let Some(store) = args.get(2) else {
+                eprintln!("dùng: {cmd} <store>");
+                std::process::exit(2);
+            };
+            match cmd {
+                "rotate-signing-key" => rotate_signing_key(store, false),
+                "revoke-signing-key" => rotate_signing_key(store, true),
+                "rollback-signing-key" => rollback_signing_key(store),
+                _ => purge_previous_signing_key(store),
+            }
+            return;
+        }
+        Some("recover-admin") => {
+            let (Some(store), Some(username)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: SDWAN_RECOVERY_PASSWORD=... recover-admin <store> <username>");
+                std::process::exit(2);
+            };
+            recover_admin(store, username);
+            return;
+        }
+        Some("console-fingerprint") => {
+            let Some(store) = args.get(2) else {
+                eprintln!("dùng: console-fingerprint <store>");
+                std::process::exit(2);
+            };
+            let (cert_der, _key) = load_or_create_console_cert(store);
+            println!("console-cert-sha256 {}", sha256_hex(&cert_der));
+            return;
+        }
+        _ => {}
+    }
     if args.get(1).map(String::as_str) == Some("console") {
-        // console <store> [addr] — console lab có đăng nhập, mặc định localhost.
+        // console <store> [addr] [--tls|--http] — mặc định TLS tích hợp,
+        // mặc định nghe localhost; HTTP chỉ loopback.
         let Some(store) = args.get(2) else {
-            eprintln!("dùng: console <store> [addr]");
+            eprintln!("dùng: console <store> [addr] [--tls|--http]");
             std::process::exit(2);
         };
-        let addr = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:51823");
-        run_console(store, addr);
+        let mut addr = "127.0.0.1:51823";
+        let mut use_tls = true;
+        for arg in &args[3..] {
+            match arg.as_str() {
+                "--tls" => use_tls = true,
+                "--http" => use_tls = false,
+                other => addr = other,
+            }
+        }
+        run_console(store, addr, use_tls);
         return;
     }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
@@ -2140,7 +2858,7 @@ fn main() {
     let (cert_der, key_der) = load_or_create_cert(store);
     println!("cert-sha256 {}", sha256_hex(&cert_der));
     let signing_seed = Arc::new(load_or_create_signing_seed(store));
-    println!("config-pubkey {}", signing_public_key_hex(&signing_seed));
+    println!("config-pubkey {}", signing_public_key_hex(&signing_seed.0));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -2211,7 +2929,7 @@ mod tests {
         let path = std::env::temp_dir().join("sdwan-test-dup.tsv");
         std::fs::write(
             &path,
-            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\nbranch\tedge-2\tBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t10.77.0.1\t-\t-\n",
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\nbranch\tedge-2\tAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\t10.77.0.1\t-\t-\n",
         )
         .unwrap();
         let _ = Registry::load(path.to_str().unwrap());
@@ -2226,14 +2944,19 @@ mod tests {
 
     #[test]
     fn console_status_never_leaks_keys_or_codes() {
-        let store = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\tabc123\n#codes\nhub\tedge-2\tdeadbeef\t9999999999\n#config-version\n7\n";
+        let fingerprint = "ab".repeat(32);
+        let code_hash = "cd".repeat(32);
+        let store = format!(
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\t{fingerprint}\n#codes\nhub\tedge-2\t{code_hash}\t9999999999\n#config-version\n7\n"
+        );
+        let store = store.as_str();
         let json = console_status_json(Some(store)).unwrap();
         assert!(json.contains("\"site\":\"hub\""), "{json}");
         assert!(json.contains("\"overlay_ip\":\"10.77.0.1\""), "{json}");
         assert!(json.contains("\"config_version\":7"), "{json}");
         assert!(!json.contains("AAAAAAAA"), "khoá công khai bị lộ: {json}");
-        assert!(!json.contains("deadbeef"), "băm mã bị lộ: {json}");
-        assert!(!json.contains("abc123"), "vân tay bị lộ: {json}");
+        assert!(!json.contains(&code_hash), "băm mã bị lộ: {json}");
+        assert!(!json.contains(&fingerprint), "vân tay bị lộ: {json}");
         assert!(!json.contains("203.0.113.10"), "endpoint bị lộ: {json}");
     }
 
@@ -2287,7 +3010,9 @@ mod tests {
         let ctx = ConsoleCtx {
             store,
             auth: Mutex::new(state),
+            tls: false,
             secure_cookie_env: false,
+            trust_proxy: false,
         };
         let head = |method: &str, path: &str| ConsoleHead {
             method: method.to_string(),
@@ -2408,6 +3133,173 @@ mod tests {
                 .iter()
                 .all(|t| *t <= std::time::Duration::from_millis(200)),
             "timeout socket vượt deadline tổng: {timeouts:?}"
+        );
+    }
+
+    #[test]
+    fn registry_parse_validates_semantics_fail_closed() {
+        let fp = "ab".repeat(32);
+        let hash = "cd".repeat(32);
+        let good = format!(
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\t{fp}\n#codes\nbranch\tedge-2\t{hash}\t9999999999\n#config-version\n7\n"
+        );
+        let reg = Registry::parse(&good, "x.tsv").unwrap();
+        assert_eq!(reg.edges.len(), 1);
+        assert_eq!(reg.config_version, 7);
+        for (why, bad) in [
+            ("ten xau", good.replace("hub\tedge-1", "Hub Xau\tedge-1")),
+            (
+                "khoa xau",
+                good.replace("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "bad-key"),
+            ),
+            ("ip khong chuan", good.replace("10.77.0.1", "10.77.00.1")),
+            ("ip ngoai dai", good.replace("10.77.0.1", "192.168.1.1")),
+            ("endpoint xau", good.replace("203.0.113.10:51820", "host:0")),
+            ("van tay xau", good.replace(&fp, "abc123")),
+            ("bam ma xau", good.replace(&hash, "deadbeef")),
+            (
+                "han ma khong chuan",
+                good.replace("9999999999", "09999999999"),
+            ),
+            ("phien ban khong chuan", good.replace("\n7\n", "\n07\n")),
+            ("thua sau phien ban", format!("{good}hub\tedge-9\n")),
+            ("muc trung", good.replace("#codes", "#codes\n#codes")),
+            ("sai thu tu muc", good.replace("#codes", "#config-version")),
+        ] {
+            assert!(
+                Registry::parse(&bad, "x.tsv").is_err(),
+                "phải từ chối: {why}"
+            );
+        }
+        // Trùng khoá/vân tay giữa hai edge bị từ chối khi nạp.
+        let dup = format!(
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t{fp}\nbranch\tedge-2\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.2\t-\t-\n#codes\n#config-version\n1\n"
+        );
+        assert!(Registry::parse(&dup, "x.tsv").is_err(), "trùng khoá");
+        // File rỗng khởi tạo hợp lệ; sổ cụt thiếu mục thì fail-closed.
+        assert!(Registry::parse("", "x.tsv").is_ok(), "file rỗng khởi tạo");
+        assert!(Registry::parse("\n\n", "x.tsv").is_ok(), "chỉ dòng trống");
+        for (why, truncated) in [
+            (
+                "chi co edge",
+                good.split("#codes").next().unwrap().to_string(),
+            ),
+            (
+                "thieu config-version",
+                good.split("#config-version").next().unwrap().to_string(),
+            ),
+            (
+                "thieu so phien ban",
+                "#codes\n#config-version\n".to_string(),
+            ),
+            ("chi co codes", "#codes\n".to_string()),
+        ] {
+            assert!(
+                Registry::parse(&truncated, "x.tsv").is_err(),
+                "sổ cụt phải từ chối: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn enroll_rejects_identity_owned_by_another_edge() {
+        let mut reg = Registry::empty("x.tsv");
+        let fp1 = "ab".repeat(32);
+        let fp2 = "cd".repeat(32);
+        let (ip, _, is_new) = reg
+            .enroll(
+                "hub",
+                "edge-1",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                None,
+                Some(fp1.clone()),
+            )
+            .unwrap();
+        assert_eq!(ip, "10.77.0.1");
+        assert!(is_new);
+        // Edge khác dùng lại khoá hoặc vân tay của edge-1: từ chối.
+        assert!(reg
+            .enroll(
+                "branch",
+                "edge-2",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                None,
+                Some(fp2.clone()),
+            )
+            .is_err());
+        assert!(reg
+            .enroll(
+                "branch",
+                "edge-2",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                None,
+                Some(fp1),
+            )
+            .is_err());
+        // Đăng ký lại chính edge-1 đổi khoá: báo identity_changed.
+        let (_, changed, is_new) = reg
+            .enroll(
+                "hub",
+                "edge-1",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                None,
+                Some(fp2),
+            )
+            .unwrap();
+        assert!(changed && !is_new);
+    }
+
+    #[test]
+    fn poisoned_mutex_fails_closed() {
+        let mutex = Arc::new(Mutex::new(1u32));
+        let clone = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("cố ý poison mutex cho test");
+        })
+        .join();
+        assert!(lock_mutex(&mutex).is_none(), "poison phải fail-closed");
+    }
+
+    /// Property/fuzz mức lab cho parser phần đầu HTTP console: đột biến xác
+    /// định, bất biến không panic và header nhạy cảm trùng luôn bị từ chối.
+    #[test]
+    fn console_head_fuzz_mutations_never_panic() {
+        let seed = b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        let mut state: u64 = 0xBEEF_2026_1226;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..3000 {
+            let mut bytes = seed.clone();
+            for _ in 0..(next() % 6) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 3 {
+                    0 => bytes[i] = (next() % 256) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    _ => bytes.insert(i, b'\n'),
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut set_timeout = |_| {};
+            let _ = read_console_head(&mut &bytes[..], deadline, &mut set_timeout);
+            let _ = Registry::parse(&String::from_utf8_lossy(&bytes), "x.tsv");
+        }
+        // Header nhạy cảm trùng lặp luôn 400.
+        let dup = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut set_timeout = |_| {};
+        assert_eq!(
+            read_console_head(&mut &dup[..], deadline, &mut set_timeout).err(),
+            Some(400)
         );
     }
 
