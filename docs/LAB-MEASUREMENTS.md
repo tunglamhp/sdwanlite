@@ -145,3 +145,17 @@ Giới hạn: số đo một máy lab; khởi động ở thang mili-giây có n
 giữa các lần đo nên chỉ kết luận không thay đổi đáng kể, trừ console
 chậm hơn khoảng 8 ms. Chưa đo trên thiết bị chi nhánh thật hay kiến
 trúc khác.
+
+## Phase 2 an toàn (2026-12-26)
+
+Đo release + strip trên cùng máy vận hành sau khi thêm console TLS tích
+hợp, neo tin cậy/xoay khoá, validate ngữ nghĩa và các trần an toàn:
+
+| Hạng mục | Controller (gồm console) | Edge |
+|---|---|---|
+| Release + strip Phase 1 → Phase 2 | 1.553.768 → 1.601.920 B (+3,1%, đo lại sau vòng sửa QC) | 1.458.528 → 1.500.512 B (+2,9%) |
+| Ngân sách (không đổi) | tối đa 1.665.000 B | tối đa 1.560.000 B |
+| Biên còn lại | 63.080 B | 59.488 B |
+
+Ngân sách Phase 1 giữ nguyên, không nới. Bằng chứng:
+`scripts/size-budget.sh` trong `scripts/verify.sh` bước 8 kèm kiểm âm.

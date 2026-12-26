@@ -86,6 +86,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -135,6 +136,7 @@ dependencies = [
  "ed25519",
  "sha2",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -310,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "sdwan-controller"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "fs2",
@@ -322,14 +324,14 @@ dependencies = [
 
 [[package]]
 name = "sdwan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
 ]
 
 [[package]]
 name = "sdwan-edge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fs2",
  "rcgen",

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Ngân sách dung lượng binary release đã strip (Phase 1 thu nhỏ 2026-12-26;
-# số đo thật edge 1.458.528 B, controller 1.553.768 B, ngân sách chừa
+# Ngân sách dung lượng binary release đã strip (ngân sách đặt ở Phase 1
+# thu nhỏ 2026-12-26, giữ nguyên qua Phase 2; số đo Phase 2 edge
+# 1.500.512 B, controller 1.601.920 B, ngân sách chừa
 # khoảng 7% biên — xem docs/LAB-MEASUREMENTS.md).
 # Vượt ngân sách là FAIL như lỗi chức năng; không hy sinh bảo mật/dễ dùng
 # để nhỏ — muốn nới ngân sách phải ghi lý do + số đo vào docs/ROADMAP.md.
@@ -8,8 +9,10 @@
 # Dùng:
 #   bash scripts/size-budget.sh
 #     Kiểm target/release/sdwan-edge và sdwan-controller (strip bản sao tạm).
-#     Chưa build release thì báo rõ và bỏ qua; build bằng:
-#       cargo build --release -p sdwan-edge -p sdwan-controller
+#     Luôn cargo build --release trước khi đo (incremental nên rẻ khi
+#     không đổi): thiếu binary thì build mới, binary cũ hơn mã nguồn thì
+#     build lại — không đo bản stale rồi tuyên bố đạt ngân sách. Build
+#     lỗi hoặc vẫn thiếu binary là FAIL rõ, không bỏ qua im lặng.
 #   bash scripts/size-budget.sh check <file> <ngân-sách-byte>
 #     Kiểm một file bất kỳ (dùng cho kiểm âm trong verify.sh).
 set -euo pipefail
@@ -33,16 +36,17 @@ if [ "${1:-}" = "check" ]; then
   exit 0
 fi
 
-missing=0
+echo "build release để đo dung lượng bản hiện tại (không bỏ qua, không đo bản stale)"
+if ! cargo build --release -p sdwan-edge -p sdwan-controller; then
+  echo "FAIL: build release lỗi, không kiểm được ngân sách dung lượng" >&2
+  exit 1
+fi
 for bin in sdwan-edge sdwan-controller; do
   if [ ! -x "target/release/$bin" ]; then
-    echo "bỏ qua $bin: chưa có binary release (cargo build --release để kiểm ngân sách)"
-    missing=1
+    echo "FAIL: vẫn thiếu target/release/$bin sau build, không kiểm được ngân sách" >&2
+    exit 1
   fi
 done
-if [ "$missing" = 1 ]; then
-  exit 0
-fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

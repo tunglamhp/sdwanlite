@@ -8,7 +8,7 @@
 //!   trong bộ nhớ, hết hạn sau 60 phút, dùng một lần rồi huỷ.
 //! - Phiên: token ngẫu nhiên 32 byte từ /dev/urandom, phía máy chủ chỉ lưu
 //!   băm SHA-256 của token và của CSRF token; cookie HttpOnly +
-//!   SameSite=Strict (thêm Secure khi chạy sau TLS, xem main.rs).
+//!   SameSite=Strict (thêm Secure mặc định khi TLS, xem main.rs).
 //! - Chống dò mật khẩu: khoá tạm theo tên đăng nhập + địa chỉ nguồn sau
 //!   một số lần sai; lỗi đăng nhập dùng chung một câu, không lộ tài khoản
 //!   có tồn tại hay không (tài khoản không tồn tại vẫn kiểm tra với một
@@ -143,19 +143,53 @@ pub fn verify_password(pw: &str, phc: &str) -> bool {
     }
 }
 
-/// Nạp tài khoản từ đĩa. Chưa có file = chưa có tài khoản. Dòng hỏng =
-/// lỗi rõ ràng (fail-closed), không bỏ qua lặng lẽ.
-pub fn load_accounts(store: &str) -> Result<Vec<Account>, String> {
-    let path = accounts_path(store);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("không đọc được file tài khoản: {e}")),
-    };
+/// Kiểm tra tham số Argon2id trong chuỗi PHC nằm trong trần an toàn:
+/// file tài khoản bị sửa với m/t/p khổng lồ không được biến lần đăng nhập
+/// thành cạn bộ nhớ/CPU. Định dạng chuẩn của thư viện:
+/// `$argon2id$v=19$m=<KiB>,t=<vòng>,p=<luồng>$<muối>$<băm>`.
+fn valid_phc_params(phc: &str) -> bool {
+    let parts: Vec<&str> = phc.split('$').collect();
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" {
+        return false;
+    }
+    let mut m = None;
+    let mut t = None;
+    let mut p = None;
+    for item in parts[3].split(',') {
+        let Some((k, v)) = item.split_once('=') else {
+            return false;
+        };
+        let Ok(value) = v.parse::<u64>() else {
+            return false;
+        };
+        match k {
+            "m" => m = Some(value),
+            "t" => t = Some(value),
+            "p" => p = Some(value),
+            _ => return false,
+        }
+    }
+    matches!(m, Some(v) if (8 * 1024..=256 * 1024).contains(&v))
+        && matches!(t, Some(v) if (1..=10).contains(&v))
+        && matches!(p, Some(v) if (1..=4).contains(&v))
+        && (16..=64).contains(&parts[4].len())
+        && (32..=128).contains(&parts[5].len())
+        && PasswordHash::new(phc).is_ok()
+}
+
+/// Phân tích nội dung file tài khoản (fail-closed, dùng cho cả nạp đĩa
+/// lẫn property test đầu vào).
+pub fn parse_accounts(text: &str) -> Result<Vec<Account>, String> {
+    if text.len() > 1024 * 1024 {
+        return Err("file tài khoản quá lớn".to_string());
+    }
     let mut accounts = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         if line.is_empty() {
             continue;
+        }
+        if accounts.len() >= 4096 {
+            return Err("quá nhiều tài khoản".to_string());
         }
         let lineno = idx + 1;
         let f: Vec<&str> = line.split('\t').collect();
@@ -169,9 +203,9 @@ pub fn load_accounts(store: &str) -> Result<Vec<Account>, String> {
         }
         let role = Role::parse(f[1])
             .ok_or_else(|| format!("file tài khoản hỏng dòng {lineno}: quyền không hợp lệ"))?;
-        if !f[2].starts_with("$argon2id$") || PasswordHash::new(f[2]).is_err() {
+        if !valid_phc_params(f[2]) {
             return Err(format!(
-                "file tài khoản hỏng dòng {lineno}: băm không hợp lệ"
+                "file tài khoản hỏng dòng {lineno}: băm/tham số không hợp lệ"
             ));
         }
         let created_unix = f[3]
@@ -195,6 +229,27 @@ pub fn load_accounts(store: &str) -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
+/// Nạp tài khoản từ đĩa (trần 1 MiB). Chưa có file = chưa có tài khoản.
+/// Dòng hỏng = lỗi rõ ràng (fail-closed), không bỏ qua lặng lẽ.
+pub fn load_accounts(store: &str) -> Result<Vec<Account>, String> {
+    let path = accounts_path(store);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("không đọc được file tài khoản: {e}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("không đọc được file tài khoản: {e}"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("file tài khoản quá lớn".to_string());
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| "file tài khoản không phải UTF-8".to_string())?;
+    parse_accounts(&text)
+}
+
 /// Ghi tài khoản nguyên tử: tmp cùng thư mục (0600 ngay từ đầu) + fsync +
 /// rename + sync thư mục, giống sổ đăng ký.
 pub fn save_accounts(store: &str, accounts: &[Account]) -> std::io::Result<()> {
@@ -209,8 +264,16 @@ pub fn save_accounts(store: &str, accounts: &[Account]) -> std::io::Result<()> {
             a.created_unix
         ));
     }
-    let tmp = format!("{path}.tmp{}", std::process::id());
-    {
+    // Tmp duy nhất (pid + nano + đếm): tmp sót từ crash không chặn lần ghi
+    // sau; lỗi ở bất kỳ bước nào cũng dọn tmp.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = format!("{path}.tmp{}-{nanos}-{n}", std::process::id());
+    let result = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -221,30 +284,38 @@ pub fn save_accounts(store: &str, accounts: &[Account]) -> std::io::Result<()> {
         let mut file = opts.open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        let parent = std::path::Path::new(&path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, &path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    let parent = std::path::Path::new(&path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    result
 }
 
 /// Khoá file cho mọi thay đổi tài khoản: hai tiến trình console không ghi
 /// đè lẫn nhau.
 pub fn accounts_lock(store: &str) -> std::io::Result<std::fs::File> {
     use fs2::FileExt;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(format!("{}.lock", accounts_path(store)))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(format!("{}.lock", accounts_path(store)))?;
     file.lock_exclusive()?;
     Ok(file)
 }
@@ -268,11 +339,49 @@ fn sanitize_audit_field(text: &str) -> String {
     }
 }
 
-/// Ghi một dòng audit: `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
+fn open_audit_append(store: &str) -> std::io::Result<std::fs::File> {
+    let path = audit_path(store);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "audit log không phải file thường",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Kiểm tra trước khi thao tác nhạy cảm: audit log phải mở ghi nối được.
+/// Thao tác fail-closed (xoay/thu hồi khoá ký, khôi phục admin) gọi hàm
+/// này TRƯỚC khi thay đổi trạng thái, nên audit không ghi được thì thao
+/// tác bị từ chối thay vì làm xong rồi mới phát hiện mất dấu vết.
+pub fn audit_writable(store: &str) -> std::io::Result<()> {
+    open_audit_append(store).map(|_| ())
+}
+
+/// Ghi một dòng audit và báo lỗi thật cho người gọi (fail-closed):
+/// `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
 /// Chỉ nhận tên đăng nhập/sự kiện/kết quả — không có tham số nào cho mật
 /// khẩu hay token, nên không thể ghi nhầm secret vào đây.
-pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
-    let path = audit_path(store);
+pub fn append_audit_checked(
+    store: &str,
+    event: &str,
+    actor: &str,
+    target: &str,
+    result: &str,
+) -> std::io::Result<()> {
     let line = format!(
         "{}\t{}\t{}\t{}\t{}\n",
         now_unix(),
@@ -281,20 +390,17 @@ pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result:
         sanitize_audit_field(target),
         sanitize_audit_field(result)
     );
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(&path) {
-        Ok(mut file) => {
-            if file.write_all(line.as_bytes()).is_ok() {
-                let _ = file.sync_all();
-            }
-        }
-        Err(e) => eprintln!("không ghi được audit log: {e}"),
+    let mut file = open_audit_append(store)?;
+    file.write_all(line.as_bytes())?;
+    file.sync_all()
+}
+
+/// Bản best-effort cho sự kiện thường (đăng nhập/đăng xuất): lỗi ghi audit
+/// được in ra nhưng không chặn luồng. Thao tác nhạy cảm phải dùng
+/// `audit_writable` + `append_audit_checked`.
+pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
+    if let Err(e) = append_audit_checked(store, event, actor, target, result) {
+        eprintln!("không ghi được audit log: {e}");
     }
 }
 
@@ -417,6 +523,22 @@ impl AuthState {
             let cutoff = now_unix().saturating_sub(3600);
             self.failures
                 .retain(|_, f| f.locked_until > now_unix() || f.last_unix > cutoff);
+            // Trần cứng: vẫn đầy thì bỏ mục không khoá cũ nhất, bảng đếm
+            // không bao giờ phình vô hạn theo tên đăng nhập bịa.
+            while self.failures.len() >= 8192 {
+                let oldest = self
+                    .failures
+                    .iter()
+                    .filter(|(_, f)| f.locked_until <= now_unix())
+                    .min_by_key(|(_, f)| f.last_unix)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(key) => {
+                        self.failures.remove(&key);
+                    }
+                    None => break,
+                }
+            }
         }
         let entry = self
             .failures
@@ -446,6 +568,20 @@ impl AuthState {
     pub fn create_session(&mut self, username: &str) -> (String, String) {
         let now = now_unix();
         self.sessions.retain(|_, s| s.expires_unix > now);
+        // Trần phiên đồng thời: đầy thì huỷ phiên hết hạn sớm nhất.
+        while self.sessions.len() >= 4096 {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_unix)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.sessions.remove(&key);
+                }
+                None => break,
+            }
+        }
         let tok = random_hex::<32>();
         let csrf = random_hex::<32>();
         self.sessions.insert(
@@ -529,6 +665,9 @@ pub fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
 /// trùng khoá, ký tự thừa sau object, escape hỏng. Hỗ trợ đầy đủ escape
 /// JSON kể cả \uXXXX và cặp surrogate.
 pub fn parse_flat_json_object(text: &str) -> Option<HashMap<String, String>> {
+    if text.len() > 16 * 1024 {
+        return None;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
     fn skip_ws(chars: &[char], pos: &mut usize) {
@@ -613,6 +752,9 @@ pub fn parse_flat_json_object(text: &str) -> Option<HashMap<String, String>> {
     loop {
         skip_ws(&chars, &mut pos);
         let key = parse_string(&chars, &mut pos)?;
+        if key.len() > 64 || map.len() >= 32 {
+            return None;
+        }
         skip_ws(&chars, &mut pos);
         if chars.get(pos) != Some(&':') {
             return None;
@@ -620,6 +762,9 @@ pub fn parse_flat_json_object(text: &str) -> Option<HashMap<String, String>> {
         pos += 1;
         skip_ws(&chars, &mut pos);
         let value = parse_string(&chars, &mut pos)?;
+        if value.len() > 4096 {
+            return None;
+        }
         if map.insert(key, value).is_some() {
             return None;
         }
@@ -785,6 +930,62 @@ mod tests {
     }
 
     #[test]
+    fn phc_params_outside_safe_range_rejected() {
+        let phc = hash_password("mat-khau-du-dai-123").unwrap();
+        assert!(valid_phc_params(&phc));
+        // m khổng lồ trong file bị sửa phải bị từ chối trước khi verify.
+        let evil = phc.replacen("m=19456", "m=999999999", 1);
+        assert_ne!(evil, phc);
+        assert!(!valid_phc_params(&evil));
+        let evil_t = phc.replacen("t=2", "t=999", 1);
+        assert!(!valid_phc_params(&evil_t));
+        let line = format!("admin\tadmin\t{evil}\t123\n");
+        assert!(parse_accounts(&line).is_err());
+    }
+
+    /// Property/fuzz mức lab cho parser JSON + file tài khoản: đột biến xác
+    /// định, bất biến không panic và kết quả parse được luôn qua validate.
+    #[test]
+    fn parser_fuzz_mutations_never_panic() {
+        let phc = hash_password("mat-khau-du-dai-123").unwrap();
+        let seed_json = "{\"username\":\"admin\",\"password\":\"x\"}".to_string();
+        let seed_accounts = format!("admin\tadmin\t{phc}\t123\n");
+        let mut state: u64 = 0xA17C_2026_1226;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..3000 {
+            for seed in [&seed_json, &seed_accounts] {
+                let mut bytes = seed.clone().into_bytes();
+                for _ in 0..(next() % 5) {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let i = (next() as usize) % bytes.len();
+                    match next() % 3 {
+                        0 => bytes[i] = b'!' + (next() % 90) as u8,
+                        1 => {
+                            bytes.remove(i);
+                        }
+                        _ => bytes.insert(i, b'"'),
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some(map) = parse_flat_json_object(&text) {
+                    assert!(map.len() <= 32);
+                    assert!(map.values().all(|v| v.len() <= 4096));
+                }
+                if let Ok(accounts) = parse_accounts(&text) {
+                    assert!(accounts.iter().all(|a| valid_phc_params(&a.phc)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cookie_parsing() {
         assert_eq!(
             cookie_value(Some("a=1; sdwan_session=abc123; b=2"), SESSION_COOKIE).as_deref(),
@@ -813,5 +1014,22 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn audit_checked_fails_closed_when_log_unwritable() {
+        let store = temp_store("audit-checked");
+        // Audit path là thư mục: preflight và ghi đều phải báo lỗi thật,
+        // không nuốt lỗi như bản best-effort.
+        std::fs::create_dir_all(audit_path(&store)).unwrap();
+        assert!(audit_writable(&store).is_err());
+        assert!(
+            append_audit_checked(&store, "signing_key_revoke", "server-file", "-", "ok").is_err()
+        );
+        std::fs::remove_dir_all(audit_path(&store)).unwrap();
+        assert!(audit_writable(&store).is_ok());
+        assert!(
+            append_audit_checked(&store, "signing_key_revoke", "server-file", "-", "ok").is_ok()
+        );
     }
 }

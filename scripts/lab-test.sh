@@ -151,12 +151,154 @@ test ! -e "$STATE/pending.bundle"
 cp "$TMP/current.bak" "$STATE/current.bundle"
 cp "$TMP/highest2.bak" "$STATE/highest.version"
 
+# --- Phase 2: neo tin cậy, xoay/thu hồi khoá ký, trần gói, đổi danh tính ---
+# Neo tin cậy đã ghim bền từ lần áp đầu tiên, quyền 0600.
+test -f "$STATE/trust-anchor.tsv"
+grep -q "^$PUBKEY[[:space:]]active" "$STATE/trust-anchor.tsv"
+test "$(stat -c %a "$STATE/trust-anchor.tsv")" = 600
+test "$(stat -c %a "$TMP/hub.key")" = 600
+$EDGE trust-status "$STATE" | grep -q "^$PUBKEY active"
+# Gói vượt trần 256 KiB bị từ chối trước khi parse.
+head -c 300000 /dev/zero >"$TMP/bundle-big.txt"
+if $EDGE apply-config-file "$TMP/bundle-big.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói vượt trần vẫn áp được" >&2; exit 1
+fi
+# Lấy gói ký bằng khoá cũ, rồi xoay khoá ký ở controller.
+$EDGE fetch-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/bundle5.txt"
+./target/debug/sdwan-controller rotate-signing-key "$STORE" >"$TMP/rotate.log"
+NEWKEY="$(awk '/new-pubkey/{print $2}' "$TMP/rotate.log")"
+test "${#NEWKEY}" = 64
+test "$NEWKEY" != "$PUBKEY"
+test "$(stat -c %a "$STORE.signing.key")" = 600
+test "$(stat -c %a "$STORE.signing.key.prev")" = 600
+test -f "$STORE.signing-rotation.txt"
+# Tuyên bố xoay khoá giả (sửa khoá mới) bị edge từ chối.
+sed "s/$NEWKEY/$WRONGKEY/" "$STORE.signing-rotation.txt" >"$TMP/rotation-fake.txt"
+if $EDGE trust-rotate "$STATE" "$TMP/rotation-fake.txt" 2>/dev/null; then
+  echo "FAIL: tuyên bố xoay khoá giả vẫn được nhận" >&2; exit 1
+fi
+# Tuyên bố thật: khoá cũ superseded, khoá mới active.
+$EDGE trust-rotate "$STATE" "$STORE.signing-rotation.txt" | grep -q '^OK'
+$EDGE trust-status "$STATE" | grep -q "^$PUBKEY superseded"
+$EDGE trust-status "$STATE" | grep -q "^$NEWKEY active"
+# Gói mới ký bằng khoá cũ bị neo tin cậy từ chối.
+if $EDGE apply-config-file "$TMP/bundle5.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói ký bằng khoá đã superseded vẫn áp được" >&2; exit 1
+fi
+# Khởi động lại controller dùng khoá mới; áp gói ký khoá mới thành công.
+kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+./target/debug/sdwan-controller 127.0.0.1:$CTRL_PORT "$STORE" >"$TMP/ctrl4.log" 2>&1 &
+CTRL_PID=$!
+sleep 1
+grep -q "config-pubkey $NEWKEY" "$TMP/ctrl4.log"
+OUT="$($EDGE apply-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$NEWKEY" "$STATE" "$TMP/wg.key")"
+echo "$OUT" | grep -q '^OK applied version '
+# Thu hồi khoá cũ hẳn: rollback bằng khoá cũ cũng bị chặn từ nay.
+$EDGE trust-revoke "$STATE" "$PUBKEY" | grep -q '^OK'
+$EDGE trust-status "$STATE" | grep -q "^$PUBKEY revoked"
+# Không thu hồi được khoá active cuối cùng.
+if $EDGE trust-revoke "$STATE" "$NEWKEY" 2>/dev/null; then
+  echo "FAIL: thu hồi khoá active cuối cùng vẫn được" >&2; exit 1
+fi
+# Xoay tiếp khi còn .prev bị chặn; purge xong mới xoay được (sổ phụ lab).
+STORE2="$TMP/reg2.tsv"
+KEY_A="$(./target/debug/sdwan-controller signing-pubkey "$STORE2")"
+./target/debug/sdwan-controller rotate-signing-key "$STORE2" >/dev/null
+if ./target/debug/sdwan-controller rotate-signing-key "$STORE2" 2>/dev/null; then
+  echo "FAIL: xoay khi còn khoá dự phòng vẫn được" >&2; exit 1
+fi
+# Rollback khoá ký quay về khoá gốc.
+./target/debug/sdwan-controller rollback-signing-key "$STORE2" >/dev/null
+test "$(./target/debug/sdwan-controller signing-pubkey "$STORE2")" = "$KEY_A"
+./target/debug/sdwan-controller purge-previous-signing-key "$STORE2" >/dev/null
+test ! -e "$STORE2.signing.key.prev"
+# Thu hồi không giữ bản dự phòng.
+./target/debug/sdwan-controller revoke-signing-key "$STORE2" >"$TMP/revoke.log"
+grep -q 'new-pubkey' "$TMP/revoke.log"
+test ! -e "$STORE2.signing.key.prev"
+# Hồi quy QC Phase 2: rotate (prev=A, cur=B) rồi revoke khi còn .prev
+# (cur=C) phải purge .prev; rollback sau đó bị từ chối và không hồi
+# sinh được A hay B.
+STORE3="$TMP/reg3.tsv"
+KEY3_A="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+./target/debug/sdwan-controller rotate-signing-key "$STORE3" >/dev/null
+KEY3_B="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+test -f "$STORE3.signing.key.prev"
+./target/debug/sdwan-controller revoke-signing-key "$STORE3" >"$TMP/revoke3.log"
+KEY3_C="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+test "$KEY3_C" != "$KEY3_A"
+test "$KEY3_C" != "$KEY3_B"
+grep -q "^old $KEY3_B\$" "$STORE3.signing-rotation.txt"
+grep -q '^kind revoke-old$' "$STORE3.signing-rotation.txt"
+test ! -e "$STORE3.signing.key.prev"
+if ./target/debug/sdwan-controller rollback-signing-key "$STORE3" 2>/dev/null; then
+  echo "FAIL: rollback sau revoke khi từng có .prev vẫn được" >&2; exit 1
+fi
+test "$(./target/debug/sdwan-controller signing-pubkey "$STORE3")" = "$KEY3_C"
+grep -q 'signing_key_revoke' "$STORE3.audit.log"
+# Audit fail-closed: audit log không ghi được (là thư mục) thì
+# rotate/revoke/recover-admin bị từ chối TRƯỚC khi đổi trạng thái.
+STORE4="$TMP/reg4.tsv"
+KEY4="$(./target/debug/sdwan-controller signing-pubkey "$STORE4")"
+mkdir "$STORE4.audit.log"
+if ./target/debug/sdwan-controller rotate-signing-key "$STORE4" 2>/dev/null; then
+  echo "FAIL: rotate khi audit không ghi được vẫn được" >&2; exit 1
+fi
+if ./target/debug/sdwan-controller revoke-signing-key "$STORE4" 2>/dev/null; then
+  echo "FAIL: revoke khi audit không ghi được vẫn được" >&2; exit 1
+fi
+test "$(./target/debug/sdwan-controller signing-pubkey "$STORE4")" = "$KEY4"
+test ! -e "$STORE4.signing.key.prev"
+if SDWAN_RECOVERY_PASSWORD=lab-recovery-failclosed-1 ./target/debug/sdwan-controller recover-admin "$STORE4" admin 2>/dev/null; then
+  echo "FAIL: recover-admin khi audit không ghi được vẫn được" >&2; exit 1
+fi
+test ! -e "$STORE4.auth.tsv"
+rmdir "$STORE4.audit.log"
+# Sổ cụt thiếu #codes/#config-version bị từ chối khi nạp (issue-code);
+# file rỗng khởi tạo vẫn hợp lệ.
+STORE5="$TMP/reg5.tsv"
+printf 'hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n' >"$STORE5"
+if ./target/debug/sdwan-controller issue-code "$STORE5" hub edge-1 2>/dev/null; then
+  echo "FAIL: sổ cụt thiếu mục vẫn nạp được" >&2; exit 1
+fi
+: >"$STORE5"
+./target/debug/sdwan-controller issue-code "$STORE5" hub edge-1 >/dev/null
+# Đổi danh tính edge bắt buộc mã mới: không mã bị từ chối (đã kiểm ở trên),
+# có mã mới thì đổi được và ghi audit identity-changed, rồi đổi lại như cũ.
+CODE5="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE5" $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk= "$TMP/hub.cert" "$TMP/hub.key")"
+test "$OUT" = "OK 10.77.0.1"
+grep -q 'edge_enroll.*identity-changed' "$STORE.audit.log"
+CODE6="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE6" $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$HUBPUB" "$TMP/hub.cert" "$TMP/hub.key")"
+test "$OUT" = "OK 10.77.0.1"
+# Khoá đang thuộc edge khác không đăng ký cho edge mới được; mã không bị đốt.
+CODE7="$(./target/debug/sdwan-controller issue-code "$STORE" branch-x edge-9)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE7" $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" branch-x edge-9 "$HUBPUB" "$TMP/x.cert" "$TMP/x.key" || true)"
+test "$OUT" = "ERR identity-in-use"
+OUT="$(SDWAN_ENROLL_CODE="$CODE7" $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" branch-x edge-9 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= "$TMP/x.cert" "$TMP/x.key")"
+echo "$OUT" | grep -q '^OK 10.77.0.'
+# Dò mã đăng ký: 10 lần sai thì khoá tạm cho site/edge đó.
+for _ in $(seq 1 10); do
+  SDWAN_ENROLL_CODE=wrong-code $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" branch-y edge-10 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= "$TMP/y.cert" "$TMP/y.key" >/dev/null 2>&1 || true
+done
+OUT="$(SDWAN_ENROLL_CODE=wrong-code $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" branch-y edge-10 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= "$TMP/y.cert" "$TMP/y.key" || true)"
+test "$OUT" = "ERR too-many-attempts"
+# Console HTTP ngoài loopback bị từ chối khởi động.
+if timeout 5 ./target/debug/sdwan-controller console "$STORE" "0.0.0.0:$CONSOLE_PORT" --http 2>/dev/null; then
+  echo "FAIL: console HTTP ngoài loopback vẫn khởi động" >&2; exit 1
+fi
+
 # --- Console lab có đăng nhập/phân quyền ---
 # Khoá dò mật khẩu rút còn 3 giây cho lab; mặc định vận hành là 300 giây.
 SDWAN_LOCK_SECS=3 ./target/debug/sdwan-controller console "$STORE" "127.0.0.1:$CONSOLE_PORT" >"$TMP/console.log" 2>&1 &
+# Chờ vân tay chứng chỉ console in ra và khoá console quyền 0600.
+for _ in $(seq 1 50); do grep -q 'console-cert-sha256' "$TMP/console.log" && break; sleep 0.2; done
+grep -q 'https://' "$TMP/console.log"
+test "$(stat -c %a "$STORE.console.key.der")" = 600
 CONSOLE_PID=$!
 CONSOLE_PORT="$CONSOLE_PORT" STORE="$STORE" CONSOLE_LOG="$TMP/console.log" python3 - <<'PYEOF'
-import http.client, json, os, re, socket, stat, time
+import hashlib, http.client, json, os, re, socket, ssl, stat, time
 
 PORT = int(os.environ["CONSOLE_PORT"])
 STORE = os.environ["STORE"]
@@ -165,8 +307,9 @@ PW_ADMIN = "lab-admin-pass-123"
 PW_ADMIN_NEW = "lab-admin-pass-456"
 PW_VIEWER = "lab-viewer-pass-123"
 
+TLS_CTX = ssl._create_unverified_context()
 def req(method, path, body=None, cookie=None, csrf=None, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    conn = http.client.HTTPSConnection("127.0.0.1", PORT, timeout=10, context=TLS_CTX)
     hdrs = {"Accept": "application/json"}
     payload = None
     if body is not None:
@@ -204,6 +347,14 @@ for _ in range(50):
 else:
     raise SystemExit("FAIL: console không khởi động")
 assert status == 200 and "DEMO" in html and "Đăng nhập" in html, "HTML thiếu DEMO/đăng nhập"
+# Vân tay chứng chỉ TLS thật phải khớp vân tay console máy chủ in ra (ghim).
+log_text = open(LOG, encoding="utf-8").read()
+m = re.search(r"console-cert-sha256 ([0-9a-f]{64})", log_text)
+assert m, "console không in vân tay chứng chỉ"
+with socket.create_connection(("127.0.0.1", PORT), timeout=5) as raw:
+    with TLS_CTX.wrap_socket(raw, server_hostname="localhost") as tls:
+        der = tls.getpeercert(True)
+assert hashlib.sha256(der).hexdigest() == m.group(1), "vân tay TLS không khớp bản in"
 assert "Chưa có đăng nhập" not in html, "HTML còn cảnh báo cũ chưa đăng nhập"
 
 # Chưa đăng nhập: API dữ liệu bị chặn, /api/me báo cần thiết lập đầu tiên.
@@ -225,7 +376,7 @@ status, headers, raw, data = req(
     {"code": setup_code, "username": "admin", "password": PW_ADMIN})
 assert status == 200 and data["role"] == "admin" and data["csrf"], f"setup hỏng: {status} {raw}"
 admin_cookie, cookie_raw = session_cookie(headers)
-assert "Secure" not in cookie_raw, "HTTP localhost không được gắn Secure"
+assert "; Secure" in cookie_raw, "TLS phải gắn Secure mặc định"
 admin_csrf = data["csrf"]
 # Thiết lập lần hai bị chặn; mã đã dùng không dùng lại được.
 assert req("POST", "/api/setup",
@@ -274,7 +425,7 @@ assert status == 403, f"Origin lạ trả {status}, chờ 403"
 assert req("POST", "/api/status", {}, cookie=admin_cookie, csrf=admin_csrf)[0] == 405
 assert req("GET", "/khong-co", cookie=admin_cookie)[0] == 404
 
-# Sau reverse proxy TLS (X-Forwarded-Proto: https) cookie mang Secure.
+# TLS tích hợp: cookie luôn Secure, kể cả khi client tự gửi X-Forwarded-Proto.
 status, headers, _, _ = req("POST", "/api/login",
                             {"username": "admin", "password": PW_ADMIN},
                             headers={"X-Forwarded-Proto": "https"})
@@ -316,7 +467,8 @@ assert s == 200, f"hết khoá vẫn không đăng nhập được: {s}"
 # Host lạ khi nghe loopback 403 kèm header bảo mật; Host loopback qua;
 # quá 32 dòng header 431.
 def raw_req(text):
-    with socket.create_connection(("127.0.0.1", PORT), timeout=5) as sk:
+    with socket.create_connection(("127.0.0.1", PORT), timeout=5) as raw:
+        sk = TLS_CTX.wrap_socket(raw, server_hostname="localhost")
         sk.sendall(text.encode())
         chunks = []
         while True:
@@ -358,8 +510,15 @@ PYEOF
 kill $CONSOLE_PID; wait $CONSOLE_PID 2>/dev/null || true
 CONSOLE_PID=""
 
-# Phiên hết hạn: console thứ hai cùng sổ, TTL phiên 2 giây cho lab.
-SDWAN_SESSION_TTL_SECS=2 ./target/debug/sdwan-controller console "$STORE" "127.0.0.1:$CONSOLE2_PORT" >"$TMP/console2.log" 2>&1 &
+# Khôi phục admin duy nhất qua truy cập file máy chủ, có audit, không lộ mật khẩu.
+SDWAN_RECOVERY_PASSWORD='lab-recovered-pass-789' ./target/debug/sdwan-controller recover-admin "$STORE" admin | grep -q '^OK'
+grep -q 'admin_recovery' "$STORE.audit.log"
+if grep -q 'lab-recovered-pass-789' "$STORE.audit.log"; then
+  echo "FAIL: audit lộ mật khẩu khôi phục" >&2; exit 1
+fi
+# Phiên hết hạn: console thứ hai cùng sổ qua HTTP loopback (--http),
+# TTL phiên 2 giây cho lab, đăng nhập bằng mật khẩu đã khôi phục.
+SDWAN_SESSION_TTL_SECS=2 ./target/debug/sdwan-controller console "$STORE" "127.0.0.1:$CONSOLE2_PORT" --http >"$TMP/console2.log" 2>&1 &
 CONSOLE2_PID=$!
 CONSOLE2_PORT="$CONSOLE2_PORT" python3 - <<'PYEOF'
 import http.client, json, os, time
@@ -382,7 +541,7 @@ def req(method, path, body=None, cookie=None):
 for _ in range(50):
     try:
         status, headers, _ = req("POST", "/api/login",
-                                 {"username": "admin", "password": "lab-admin-pass-456"})
+                                 {"username": "admin", "password": "lab-recovered-pass-789"})
         break
     except OSError:
         time.sleep(0.2)
