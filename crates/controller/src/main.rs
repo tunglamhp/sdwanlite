@@ -1,34 +1,86 @@
 //! Controller tối thiểu (giai đoạn 2).
 //!
-//! Giao thức dòng qua TCP, chỉ dùng trong lab cho tới khi có TLS xác thực
-//! hai chiều (xem docs/SECURITY.md — không triển khai thật ở trạng thái này):
-//! - `ENROLL <site> <edge> <public_key> [endpoint]` -> `OK <overlay_ip>`
-//! - `PEERS` -> mỗi dòng `PEER <site> <edge> <public_key> <overlay_ip> <endpoint|->`, kết thúc `END`
+//! Giao thức dòng qua TLS (rustls). Controller tự sinh chứng chỉ nếu chưa có;
+//! edge ghim vân tay SHA-256 của chứng chỉ (pinning) — vân tay in ra khi
+//! controller khởi động để quản trị viên chuyển cho edge qua kênh tin cậy.
+//! - `ENROLL <site> <edge> <public_key> <code> [endpoint]` -> `OK <overlay_ip>`
+//!   Mã đăng ký một lần do `issue-code` phát, gắn site/edge, hết hạn 24h,
+//!   lưu dạng băm SHA-256 và bị tiêu huỷ ngay sau lần dùng đúng đầu tiên.
+//! - `PEERS <site> <edge>` (edge đã đăng ký) -> các dòng PEER, kết thúc `END`
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
 //! - `PING` -> `PONG`
 //!
-//! Sổ đăng ký lưu ở file TSV để khởi động lại không cấp trùng địa chỉ.
+//! Sổ đăng ký và mã chờ lưu ở file TSV cạnh nhau; chứng chỉ/khoá TLS ở
+//! `<store>.cert.der` / `<store>.key.der` (khoá riêng đặt quyền 0600).
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use sdwan_core::{valid_name, valid_wireguard_public_key, EdgeRecord, OverlayAllocator};
 
+struct PendingCode {
+    site: String,
+    edge: String,
+    code_hash_hex: String,
+    expires_unix: u64,
+}
+
 struct Registry {
     edges: BTreeMap<(String, String), EdgeRecord>,
+    codes: Vec<PendingCode>,
     allocator: OverlayAllocator,
     store_path: String,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// So sánh hằng-thời-gian cho băm mã đăng ký.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Registry {
     fn load(store_path: &str) -> Self {
         let mut reg = Registry {
             edges: BTreeMap::new(),
+            codes: Vec::new(),
             allocator: OverlayAllocator::default(),
             store_path: store_path.to_string(),
         };
+        if let Ok(text) = std::fs::read_to_string(format!("{store_path}.codes.tsv")) {
+            for line in text.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() == 4 {
+                    if let Ok(exp) = f[3].parse::<u64>() {
+                        reg.codes.push(PendingCode {
+                            site: f[0].to_string(),
+                            edge: f[1].to_string(),
+                            code_hash_hex: f[2].to_string(),
+                            expires_unix: exp,
+                        });
+                    }
+                }
+            }
+        }
         if let Ok(text) = std::fs::read_to_string(store_path) {
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
@@ -68,6 +120,36 @@ impl Registry {
         let tmp = format!("{}.tmp", self.store_path);
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, &self.store_path);
+        }
+        let mut codes = String::new();
+        for c in &self.codes {
+            codes.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                c.site, c.edge, c.code_hash_hex, c.expires_unix
+            ));
+        }
+        let codes_path = format!("{}.codes.tsv", self.store_path);
+        let tmp = format!("{codes_path}.tmp");
+        if std::fs::write(&tmp, codes).is_ok() {
+            let _ = std::fs::rename(&tmp, &codes_path);
+        }
+    }
+
+    /// Kiểm tra và tiêu huỷ mã một lần cho đúng site/edge. Sai/hết hạn: giữ nguyên.
+    fn consume_code(&mut self, site: &str, edge: &str, code: &str) -> bool {
+        let hash = sha256_hex(code.as_bytes());
+        let now = now_unix();
+        if let Some(pos) = self.codes.iter().position(|c| {
+            c.site == site
+                && c.edge == edge
+                && c.expires_unix >= now
+                && constant_time_eq(&c.code_hash_hex, &hash)
+        }) {
+            self.codes.remove(pos);
+            self.save();
+            true
+        } else {
+            false
         }
     }
 
@@ -114,13 +196,8 @@ impl Registry {
     }
 }
 
-fn handle(stream: TcpStream, registry: Arc<Mutex<Registry>>) {
-    let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-    let mut writer = stream;
+fn handle(stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, registry: Arc<Mutex<Registry>>) {
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
         line.clear();
@@ -131,13 +208,26 @@ fn handle(stream: TcpStream, registry: Arc<Mutex<Registry>>) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let reply = match parts.as_slice() {
             ["PING"] => "PONG\n".to_string(),
-            ["ENROLL", site, edge, public_key] => {
-                enroll_reply(&registry, site, edge, public_key, None)
+            ["ENROLL", site, edge, public_key, code] => {
+                enroll_reply(&registry, site, edge, public_key, code, None)
             }
-            ["ENROLL", site, edge, public_key, endpoint] => {
-                enroll_reply(&registry, site, edge, public_key, Some(endpoint.to_string()))
-            }
-            ["PEERS"] => {
+            ["ENROLL", site, edge, public_key, code, endpoint] => enroll_reply(
+                &registry,
+                site,
+                edge,
+                public_key,
+                code,
+                Some(endpoint.to_string()),
+            ),
+            ["PEERS", site, edge] => {
+                let known = {
+                    let reg = registry.lock().unwrap();
+                    reg.edges
+                        .contains_key(&(site.to_string(), edge.to_string()))
+                };
+                if !known {
+                    "ERR not-enrolled\n".to_string()
+                } else {
                 let reg = registry.lock().unwrap();
                 let mut out = String::new();
                 for rec in reg.edges.values() {
@@ -152,6 +242,7 @@ fn handle(stream: TcpStream, registry: Arc<Mutex<Registry>>) {
                 }
                 out.push_str("END\n");
                 out
+                }
             }
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
@@ -162,10 +253,10 @@ fn handle(stream: TcpStream, registry: Arc<Mutex<Registry>>) {
             .to_string(),
             _ => "ERR unknown-command\n".to_string(),
         };
-        if writer.write_all(reply.as_bytes()).is_err() {
+        if reader.get_mut().write_all(reply.as_bytes()).is_err() {
             return;
         }
-        let _ = peer;
+        let _ = reader.get_mut().flush();
     }
 }
 
@@ -174,30 +265,112 @@ fn enroll_reply(
     site: &str,
     edge: &str,
     public_key: &str,
+    code: &str,
     endpoint: Option<String>,
 ) -> String {
     let mut reg = registry.lock().unwrap();
+    if !reg.consume_code(site, edge, code) {
+        return "ERR invalid-or-expired-code\n".to_string();
+    }
     match reg.enroll(site, edge, public_key, endpoint) {
         Ok(ip) => format!("OK {ip}\n"),
         Err(e) => format!("{e}\n"),
     }
 }
 
+fn load_or_create_cert(store: &str) -> (Vec<u8>, Vec<u8>) {
+    let cert_path = format!("{store}.cert.der");
+    let key_path = format!("{store}.key.der");
+    if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+        return (cert, key);
+    }
+    let certified = rcgen::generate_simple_self_signed(vec!["sdwan-controller".to_string()])
+        .expect("generate controller certificate");
+    let cert_der = certified.cert.der().to_vec();
+    let key_der = certified.key_pair.serialize_der();
+    std::fs::write(&cert_path, &cert_der).expect("write cert");
+    std::fs::write(&key_path, &key_der).expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    (cert_der, key_der)
+}
+
+fn issue_code(store: &str, site: &str, edge: &str) {
+    if !valid_name(site) || !valid_name(edge) {
+        eprintln!("ERR invalid-name");
+        std::process::exit(2);
+    }
+    let mut raw = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .expect("read /dev/urandom");
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let code = format!(
+        "{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..16],
+        &hex[16..24],
+        &hex[24..32]
+    );
+    let mut reg = Registry::load(store);
+    // Mã mới thay mã cũ chưa dùng của cùng edge.
+    reg.codes.retain(|c| !(c.site == site && c.edge == edge));
+    reg.codes.push(PendingCode {
+        site: site.to_string(),
+        edge: edge.to_string(),
+        code_hash_hex: sha256_hex(code.as_bytes()),
+        expires_unix: now_unix() + 24 * 3600,
+    });
+    reg.save();
+    println!("{code}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("issue-code") {
+        // issue-code <store> <site> <edge> — in mã một lần duy nhất ra stdout.
+        let (Some(store), Some(site), Some(edge)) = (args.get(2), args.get(3), args.get(4))
+        else {
+            eprintln!("dùng: issue-code <store> <site> <edge>");
+            std::process::exit(2);
+        };
+        issue_code(store, site, edge);
+        return;
+    }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
     let store = args
         .get(2)
         .map(String::as_str)
         .unwrap_or("controller-registry.tsv");
+    let (cert_der, key_der) = load_or_create_cert(store);
+    println!("cert-sha256 {}", sha256_hex(&cert_der));
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .expect("tls server config");
+    let config = Arc::new(config);
     let registry = Arc::new(Mutex::new(Registry::load(store)));
     let listener = TcpListener::bind(addr).expect("bind controller");
-    println!("sdwan-controller {} listening on {addr} (lab protocol, no TLS yet)", env!("CARGO_PKG_VERSION"));
+    println!(
+        "sdwan-controller {} listening on {addr} (TLS, cert pinning)",
+        env!("CARGO_PKG_VERSION")
+    );
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => {
+            Ok(tcp) => {
                 let reg = Arc::clone(&registry);
-                std::thread::spawn(move || handle(s, reg));
+                let cfg = Arc::clone(&config);
+                std::thread::spawn(move || {
+                    if let Ok(conn) = rustls::ServerConnection::new(cfg) {
+                        handle(rustls::StreamOwned::new(conn, tcp), reg);
+                    }
+                });
             }
             Err(e) => eprintln!("accept error: {e}"),
         }

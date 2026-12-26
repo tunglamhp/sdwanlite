@@ -26,32 +26,35 @@ fn main() {
         }
         Some("simulate") => simulate(),
         Some("enroll") => {
-            // enroll <controller> <site> <edge> <public_key> [endpoint]
-            let (Some(ctrl), Some(site), Some(edge), Some(key)) = (
+            // enroll <controller> <cert-sha256> <site> <edge> <public_key> <code> [endpoint]
+            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(key), Some(code)) = (
                 args.get(2),
                 args.get(3),
                 args.get(4),
                 args.get(5),
+                args.get(6),
+                args.get(7),
             ) else {
-                eprintln!("dùng: enroll <controller> <site> <edge> <public_key> [endpoint]");
+                eprintln!("dùng: enroll <controller> <cert-sha256> <site> <edge> <public_key> <code> [endpoint]");
                 std::process::exit(2);
             };
-            let endpoint = args.get(6).map(String::as_str);
-            enroll(ctrl, site, edge, key, endpoint);
+            let endpoint = args.get(8).map(String::as_str);
+            enroll(ctrl, pin, site, edge, key, code, endpoint);
         }
         Some("wg-config") => {
-            // wg-config <controller> <site> <edge> <private_key_file>
+            // wg-config <controller> <cert-sha256> <site> <edge> <private_key_file>
             // Khoá riêng đọc từ file tại máy edge, không gửi đi đâu.
-            let (Some(ctrl), Some(site), Some(edge), Some(key_file)) = (
+            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(key_file)) = (
                 args.get(2),
                 args.get(3),
                 args.get(4),
                 args.get(5),
+                args.get(6),
             ) else {
-                eprintln!("dùng: wg-config <controller> <site> <edge> <private_key_file>");
+                eprintln!("dùng: wg-config <controller> <cert-sha256> <site> <edge> <private_key_file>");
                 std::process::exit(2);
             };
-            wg_config(ctrl, site, edge, key_file);
+            wg_config(ctrl, pin, site, edge, key_file);
         }
         _ => {
             eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ...", env!("CARGO_PKG_VERSION"));
@@ -162,8 +165,84 @@ fn simulate() {
     }
 }
 
-fn controller_command(ctrl: &str, command: &str) -> Vec<String> {
-    let mut stream = TcpStream::connect(ctrl).expect("connect controller");
+/// Bộ xác minh ghim vân tay SHA-256 của chứng chỉ controller.
+/// Vân tay nhận qua kênh tin cậy (quản trị viên đọc từ controller),
+/// không tin chứng chỉ tự ký nào khác.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_sha256_hex: String,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(end_entity.as_ref());
+        let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if actual.eq_ignore_ascii_case(&self.expected_sha256_hex) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "cert fingerprint mismatch — refusing controller".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn controller_command(ctrl: &str, pin_sha256_hex: &str, command: &str) -> Vec<String> {
+    let tcp = TcpStream::connect(ctrl).expect("connect controller");
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
+            expected_sha256_hex: pin_sha256_hex.to_string(),
+        }))
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from("sdwan-controller")
+        .expect("server name");
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .expect("tls client");
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
     stream
         .write_all(format!("{command}\n").as_bytes())
         .expect("send command");
@@ -186,23 +265,31 @@ fn controller_command(ctrl: &str, command: &str) -> Vec<String> {
     lines
 }
 
-fn enroll(ctrl: &str, site: &str, edge: &str, public_key: &str, endpoint: Option<&str>) {
+fn enroll(
+    ctrl: &str,
+    pin: &str,
+    site: &str,
+    edge: &str,
+    public_key: &str,
+    code: &str,
+    endpoint: Option<&str>,
+) {
     let cmd = match endpoint {
-        Some(ep) => format!("ENROLL {site} {edge} {public_key} {ep}"),
-        None => format!("ENROLL {site} {edge} {public_key}"),
+        Some(ep) => format!("ENROLL {site} {edge} {public_key} {code} {ep}"),
+        None => format!("ENROLL {site} {edge} {public_key} {code}"),
     };
-    for line in controller_command(ctrl, &cmd) {
+    for line in controller_command(ctrl, pin, &cmd) {
         println!("{line}");
     }
 }
 
-fn wg_config(ctrl: &str, site: &str, edge: &str, private_key_file: &str) {
+fn wg_config(ctrl: &str, pin: &str, site: &str, edge: &str, private_key_file: &str) {
     let private_key = std::fs::read_to_string(private_key_file)
         .expect("read private key file")
         .trim()
         .to_string();
     let mut peers: Vec<EdgeRecord> = Vec::new();
-    for line in controller_command(ctrl, "PEERS") {
+    for line in controller_command(ctrl, pin, &format!("PEERS {site} {edge}")) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() == 6 && f[0] == "PEER" {
             peers.push(EdgeRecord {

@@ -15,8 +15,9 @@
       sổ đăng ký bền qua khởi động lại, chính sách 3 lớp, danh sách peer.
 - [x] Edge: enroll + sinh cấu hình WireGuard từ peer của controller
       (khoá riêng ở lại máy edge).
-- [ ] TLS xác thực hai chiều cho kênh điều khiển (bắt buộc trước mạng thật),
-      mã đăng ký một lần, cấu hình ký số + rollback.
+- [x] TLS kênh điều khiển (rustls, ghim vân tay chứng chỉ controller),
+      mã đăng ký một lần gắn site/edge, hết hạn 24h, lưu dạng băm.
+- [ ] Xác thực hai chiều bằng chứng chỉ edge, cấu hình ký số + rollback.
 - [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
