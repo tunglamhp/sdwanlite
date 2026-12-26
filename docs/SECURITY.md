@@ -128,9 +128,19 @@
   dạng chuẩn trong trần (trễ/jitter 0..=10000, mất gói 0..=100%), tên
   đường dạng chuẩn, giả mạo/ngoài trần/traversal bị chặn (pentest lab).
   Console xuất trạng thái + SLA 7 ngày kèm mẫu số, không endpoint/
-  khoá/vân tay; lịch sử hỏng báo chưa đọc được, không bịa tỉ lệ. Số đo
-  là edge tự báo, chưa phải đo độc lập từ controller; lịch sử không
-  chứa nội dung lưu lượng hay secret.
+  khoá/vân tay; lịch sử hỏng báo chưa đọc được, không bịa tỉ lệ. Lịch
+  sử không chứa nội dung lưu lượng hay secret.
+- Đo độc lập từ controller (lab, 0.8.0): `MEASURE` qua mTLS đúng danh
+  tính đã đăng ký; controller gửi 10 thử thách ECHO nonce ngẫu nhiên
+  128 bit, tự bấm giờ, hạn 500 mili-giây/thử thách, trả lời sai
+  seq/nonce bị bỏ qua (chống giả mạo/phát lại), giới hạn 1 lần/10 giây
+  mỗi edge đặt chỗ trước khi đo kể cả đo hỏng; edge chỉ trả lời đúng
+  dạng chuẩn tối đa 20 thử thách trên kết nối mTLS đã ghim chứng chỉ
+  mà chính nó mở, không phản xạ payload tuỳ ý. Mẫu nhãn nguồn
+  controller-measured đường `control`, tách khỏi edge-reported;
+  lịch sử/seen thêm trường nguồn, file cũ đọc thành edge tự báo; mất
+  toàn bộ không ghi RTT bịa. Số đo là kênh điều khiển, chưa phải
+  đường dữ liệu overlay/WAN.
 - Sao lưu/khôi phục (lab): gói một file 0600 chứa khoá riêng + băm mật
   khẩu nên phải bảo vệ như khoá; không ghi đè gói có sẵn, khôi phục từ
   chối gói quyền rộng hơn 0600, manifest SHA-256 từng thành phần +
@@ -140,12 +150,24 @@
   `controller_backup`/`controller_restore`, log không chứa secret.
   Trần gói 16 MiB (mỗi thành phần 8 MiB). Seen/lịch sử hỏng bị loại
   khỏi gói kèm cảnh báo; sổ/tài khoản/khoá hỏng chặn sao lưu. Dừng
-  controller/console trước khi khôi phục; gói chưa mã hoá — mã hoá khi
-  lưu trữ ngoài máy là trách nhiệm vận hành viên, chưa có sao lưu mã
-  hoá tích hợp.
+  controller/console trước khi khôi phục.
+- Sao lưu mã hoá (0.8.0): gói mới bản 2 mã hoá AES-256-GCM (ring)
+  toàn bộ gói rõ, khoá Argon2id m=64 MiB/t=3/p=1, muối/nonce ngẫu
+  nhiên /dev/urandom, header (phiên bản/tham số/muối/nonce) là AAD;
+  mật khẩu 12-128 ký tự chỉ qua SDWAN_BACKUP_PASSWORD hoặc stdin khi
+  SDWAN_BACKUP_PASSWORD_STDIN=1, không argv/log/audit, xoá khỏi bộ
+  nhớ sau khi dùng. Sai mật khẩu/sửa byte/cụt gói fail-closed cùng
+  một lỗi chung; trần tham số KDF khi đọc (m tối đa 128 MiB, t tối đa
+  5, m*t tối đa 384 MiB-vòng) chống cạn CPU/RAM. Gói rõ bản 1 cũ vẫn
+  verify/restore kèm cảnh báo chưa mã hoá; audit phân biệt
+  backup-encrypted/backup-plain-legacy. Không có đường khôi phục khi
+  mất mật khẩu.
 - TLS 1.3 duy nhất từ 0.7.0 (bỏ TLS 1.2): kênh điều khiển hai đầu đều
   của SDWANLITE; console cần trình duyệt hỗ trợ TLS 1.3. Pentest lab
-  kiểm TLS 1.2 bị từ chối.
+  kiểm TLS 1.2 bị từ chối. Từ 0.8.0 provider TLS thu hẹp: chỉ
+  AES-128-GCM-SHA256 + X25519 + xác minh ECDSA P-256/SHA-256, khoá
+  riêng nạp chỉ ECDSA (chứng chỉ SDWANLITE tự sinh đều ECDSA P-256);
+  console cần trình duyệt hiện đại hỗ trợ TLS 1.3/X25519/AES-GCM.
 - Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
   `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
   mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc

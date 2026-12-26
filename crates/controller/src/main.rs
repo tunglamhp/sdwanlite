@@ -16,12 +16,20 @@
 //!   lịch sử giữ tối đa 30 ngày và 50.000 mẫu mới nhất, console báo SLA
 //!   7 ngày kèm mẫu số). Dạng REPORT cũ 2 số vẫn được nhận (jitter chưa
 //!   rõ, đường `-`).
+//! - `MEASURE <site> <edge>` (mTLS như PEERS): controller tự đo kênh
+//!   điều khiển tới edge bằng 10 thử thách ECHO nonce ngẫu nhiên, tự bấm
+//!   giờ RTT/jitter/mất gói (không tin số edge tự báo), ghi lịch sử nhãn
+//!   nguồn controller-measured, đường `control`; giới hạn 1 lần/10 giây
+//!   mỗi edge. Đây là số đo kênh điều khiển, không phải đường dữ liệu.
 //! - `backup <store> <file>`, `verify-backup <file>`,
-//!   `restore <store> <file>`: sao lưu một file 0600 gồm sổ/tài khoản/
+//!   `restore <store> <file>`: sao lưu mã hoá một file 0600 (Argon2id +
+//!   AES-256-GCM, mật khẩu qua SDWAN_BACKUP_PASSWORD hoặc stdin khi đặt
+//!   SDWAN_BACKUP_PASSWORD_STDIN=1, không qua argv) gồm sổ/tài khoản/
 //!   audit/seen/lịch sử/khoá ký/chứng chỉ kèm manifest SHA-256 từng
-//!   file và checksum toàn gói; khôi phục kiểm chứng trước/sau, ghi
-//!   nguyên tử từng file, lỗi thì quay về trạng thái trước khôi phục.
-//!   Dừng controller/console trước khi khôi phục.
+//!   file và checksum toàn gói trong phần rõ; gói cũ chưa mã hoá vẫn
+//!   đọc được kèm cảnh báo. Khôi phục kiểm chứng trước/sau, ghi nguyên
+//!   tử từng file, lỗi thì quay về trạng thái trước khôi phục. Dừng
+//!   controller/console trước khi khôi phục.
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + mạng site (dòng SITE:
 //!   LAN/MTU/DNS từng site, khi đã khai) + peer, dòng SIGNATURE, END.
@@ -180,6 +188,9 @@ struct Registry {
     /// Đếm lần đăng ký sai mã theo site/edge (chỉ trong bộ nhớ): chặn dò
     /// mã đăng ký và cạn tài nguyên; không lưu đĩa.
     enroll_failures: std::collections::HashMap<String, (u32, u64)>,
+    /// Lần MEASURE gần nhất theo site|edge (chỉ bộ nhớ): giới hạn tần
+    /// suất đo độc lập, chống biến controller thành máy phát echo.
+    measure_last: std::collections::HashMap<String, u64>,
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -188,6 +199,12 @@ fn sha256_hex(data: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 fn now_unix() -> u64 {
@@ -206,6 +223,9 @@ struct SeenEntry {
     unix: u64,
     rtt_ms: Option<u32>,
     loss_x10: Option<u32>,
+    /// Nguồn của số đo: "edge" (tự báo) hoặc "controller" (tự đo);
+    /// None khi chưa có số đo. File cũ 5 trường đọc thành nguồn edge.
+    source: Option<&'static str>,
 }
 
 const SEEN_MAX_ENTRIES: usize = 4096;
@@ -228,9 +248,15 @@ fn parse_seen(text: &str) -> Result<BTreeMap<(String, String), SeenEntry>, Strin
         }
         let f: Vec<&str> = line.split('\t').collect();
         let bad = || format!("seen line {} invalid", i + 1);
-        if f.len() != 5 || !valid_name(f[0]) || !valid_name(f[1]) {
+        if !(f.len() == 5 || f.len() == 6) || !valid_name(f[0]) || !valid_name(f[1]) {
             return Err(bad());
         }
+        let source = match f.get(5) {
+            None | Some(&"edge") => Some("edge"),
+            Some(&"controller") => Some("controller"),
+            Some(&"-") => None,
+            _ => return Err(bad()),
+        };
         let unix: u64 = f[2].parse().map_err(|_| bad())?;
         let num = |v: &str, max: u32| -> Result<Option<u32>, String> {
             if v == "-" {
@@ -246,6 +272,11 @@ fn parse_seen(text: &str) -> Result<BTreeMap<(String, String), SeenEntry>, Strin
             unix,
             rtt_ms: num(f[3], 10_000)?,
             loss_x10: num(f[4], 1_000)?,
+            source: if f[3] == "-" && f[4] == "-" {
+                None
+            } else {
+                source
+            },
         };
         if map
             .insert((f[0].to_string(), f[1].to_string()), entry)
@@ -268,7 +299,7 @@ fn record_seen(
     store: &str,
     site: &str,
     edge: &str,
-    metrics: Option<(u32, u32)>,
+    metrics: Option<(u32, u32, &'static str)>,
 ) -> std::io::Result<()> {
     let path = seen_path(store);
     let mut map = match read_bounded_file(&path, 1024 * 1024) {
@@ -285,9 +316,13 @@ fn record_seen(
         ));
     }
     let prev = map.get(&(site.to_string(), edge.to_string()));
-    let (rtt_ms, loss_x10) = match metrics {
-        Some((r, l)) => (Some(r), Some(l)),
-        None => (prev.and_then(|e| e.rtt_ms), prev.and_then(|e| e.loss_x10)),
+    let (rtt_ms, loss_x10, source) = match metrics {
+        Some((r, l, src)) => (Some(r), Some(l), Some(src)),
+        None => (
+            prev.and_then(|e| e.rtt_ms),
+            prev.and_then(|e| e.loss_x10),
+            prev.and_then(|e| e.source),
+        ),
     };
     map.insert(
         (site.to_string(), edge.to_string()),
@@ -295,19 +330,21 @@ fn record_seen(
             unix: now_unix(),
             rtt_ms,
             loss_x10,
+            source,
         },
     );
     let mut out = String::new();
     for ((site, edge), e) in &map {
         out.push_str(&format!(
-            "{site}\t{edge}\t{}\t{}\t{}\n",
+            "{site}\t{edge}\t{}\t{}\t{}\t{}\n",
             e.unix,
             e.rtt_ms
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
             e.loss_x10
                 .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".into())
+                .unwrap_or_else(|| "-".into()),
+            e.source.unwrap_or("-")
         ));
     }
     write_atomic_secret(&path, out.as_bytes())
@@ -328,9 +365,11 @@ fn seen_state(entry: Option<&SeenEntry>, now: u64) -> (&'static str, Option<u64>
 }
 
 // ---- Lịch sử chất lượng đường + SLA ------------------------------------
-// Mỗi REPORT xác thực thêm một mẫu vào `<store>.history.tsv` (0600, ghi
-// nguyên tử dưới khoá sổ): unix, site, edge, đường, rtt_ms, jitter_x10
-// (mili-giây nhân 10, `-` khi edge cũ không báo), loss_x10. Không chứa
+// Mỗi REPORT xác thực và mỗi MEASURE của controller thêm một mẫu vào
+// `<store>.history.tsv` (0600, ghi nguyên tử dưới khoá sổ): unix, site,
+// edge, đường, rtt_ms, jitter_x10 (mili-giây nhân 10, `-` khi edge cũ
+// không báo), loss_x10, nguồn đo (`edge` tự báo / `controller` tự đo;
+// file cũ 7 trường đọc thành nguồn edge). Không chứa
 // secret/nội dung lưu lượng. Retention rõ: tối đa 30 ngày VÀ tối đa
 // 50.000 mẫu mới nhất (trần nào chạm trước thì cắt theo trần đó); mẫu
 // cùng site/edge/đường trong 10 giây bị gộp thành mẫu mới nhất để một
@@ -349,6 +388,7 @@ struct HistoryEntry {
     rtt_ms: u32,
     jitter_x10: Option<u32>,
     loss_x10: u32,
+    source: &'static str,
 }
 
 fn history_path(store: &str) -> String {
@@ -363,7 +403,7 @@ fn parse_history(text: &str) -> Result<Vec<HistoryEntry>, String> {
         }
         let f: Vec<&str> = line.split('\t').collect();
         let bad = || format!("history line {} invalid", i + 1);
-        if f.len() != 7
+        if !(f.len() == 7 || f.len() == 8)
             || !valid_name(f[1])
             || !valid_name(f[2])
             || !(f[3] == "-" || valid_name(f[3]))
@@ -393,6 +433,11 @@ fn parse_history(text: &str) -> Result<Vec<HistoryEntry>, String> {
                 Some(num(f[5], 10_000)?)
             },
             loss_x10: num(f[6], 1_000)?,
+            source: match f.get(7) {
+                None | Some(&"edge") => "edge",
+                Some(&"controller") => "controller",
+                _ => return Err(bad()),
+            },
         });
         if out.len() > HISTORY_MAX_ENTRIES {
             return Err(bad());
@@ -411,11 +456,9 @@ fn prune_history(mut entries: Vec<HistoryEntry>, now: u64) -> Vec<HistoryEntry> 
     // Gộp: mẫu mới hơn trong 10 giây cùng site/edge/đường thay mẫu cũ.
     let mut kept: Vec<HistoryEntry> = Vec::with_capacity(entries.len());
     for e in entries {
-        if let Some(prev) = kept
-            .iter_mut()
-            .rev()
-            .find(|p: &&mut HistoryEntry| p.site == e.site && p.edge == e.edge && p.path == e.path)
-        {
+        if let Some(prev) = kept.iter_mut().rev().find(|p: &&mut HistoryEntry| {
+            p.site == e.site && p.edge == e.edge && p.path == e.path && p.source == e.source
+        }) {
             if e.unix.saturating_sub(prev.unix) < 10 {
                 *prev = e;
                 continue;
@@ -433,7 +476,7 @@ fn render_history(entries: &[HistoryEntry]) -> String {
     let mut out = String::new();
     for e in entries {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             e.unix,
             e.site,
             e.edge,
@@ -442,7 +485,8 @@ fn render_history(entries: &[HistoryEntry]) -> String {
             e.jitter_x10
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
-            e.loss_x10
+            e.loss_x10,
+            e.source
         ));
     }
     out
@@ -450,6 +494,7 @@ fn render_history(entries: &[HistoryEntry]) -> String {
 
 /// Ghi một mẫu lịch sử. Người gọi giữ khoá sổ. File lịch sử hỏng: lỗi rõ
 /// (không tự xoá bằng chứng), REPORT báo storage để vận hành viên xử lý.
+#[allow(clippy::too_many_arguments)]
 fn record_history(
     store: &str,
     site: &str,
@@ -458,6 +503,7 @@ fn record_history(
     rtt_ms: u32,
     jitter_x10: Option<u32>,
     loss_x10: u32,
+    source: &'static str,
 ) -> std::io::Result<()> {
     let file = history_path(store);
     let mut entries = match read_bounded_file(&file, HISTORY_MAX_BYTES) {
@@ -487,6 +533,7 @@ fn record_history(
         rtt_ms,
         jitter_x10,
         loss_x10,
+        source,
     });
     let entries = prune_history(entries, now);
     write_atomic_secret(&file, render_history(&entries).as_bytes())
@@ -521,10 +568,10 @@ fn sla_json(history_text: Option<&str>, now: u64) -> String {
     };
     // (samples, ok, rtt_sum, jitter_sum_x10, jitter_n, loss_sum_x10, first, last)
     type Agg = (u64, u64, u64, u64, u64, u64, u64, u64);
-    let mut groups: BTreeMap<(String, String, String), Agg> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String, &'static str), Agg> = BTreeMap::new();
     for e in entries.iter().filter(|e| e.unix >= from && e.unix <= now) {
         let a = groups
-            .entry((e.site.clone(), e.edge.clone(), e.path.clone()))
+            .entry((e.site.clone(), e.edge.clone(), e.path.clone(), e.source))
             .or_insert((0, 0, 0, 0, 0, 0, e.unix, e.unix));
         a.0 += 1;
         if e.rtt_ms < DEGRADED_RTT_MS && e.loss_x10 < DEGRADED_LOSS_X10 {
@@ -541,12 +588,17 @@ fn sla_json(history_text: Option<&str>, now: u64) -> String {
     }
     let paths: Vec<String> = groups
         .iter()
-        .map(|((site, edge, path), a)| {
+        .map(|((site, edge, path, source), a)| {
             format!(
-                "{{\"site\":\"{}\",\"edge\":\"{}\",\"path\":\"{}\",\"samples\":{},\"ok_samples\":{},\"sla_percent\":{},\"avg_rtt_ms\":{},\"avg_jitter_ms\":{},\"avg_loss_percent\":{},\"first_unix\":{},\"last_unix\":{}}}",
+                "{{\"site\":\"{}\",\"edge\":\"{}\",\"path\":\"{}\",\"source\":\"{}\",\"samples\":{},\"ok_samples\":{},\"sla_percent\":{},\"avg_rtt_ms\":{},\"avg_jitter_ms\":{},\"avg_loss_percent\":{},\"first_unix\":{},\"last_unix\":{}}}",
                 json_escape(site),
                 json_escape(edge),
                 json_escape(path),
+                if *source == "controller" {
+                    "controller-measured"
+                } else {
+                    "edge-reported"
+                },
                 a.0,
                 a.1,
                 decimal1(a.1 * 100, a.0),
@@ -605,6 +657,7 @@ impl Registry {
             config_version: 0,
             store_path: store_path.to_string(),
             enroll_failures: std::collections::HashMap::new(),
+            measure_last: std::collections::HashMap::new(),
         }
     }
 
@@ -1152,6 +1205,9 @@ fn handle(
                 (rtt, loss, jitter, path),
                 &peer_fingerprint,
             ),
+            ["MEASURE", site, edge] => {
+                measure_reply(&mut reader, &registry, site, edge, &peer_fingerprint)
+            }
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
                 "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02\n",
@@ -1606,6 +1662,7 @@ fn report_reply(
         rtt_ms,
         jitter_x10,
         loss_x10,
+        "edge",
     )
     .is_err()
     {
@@ -1615,9 +1672,188 @@ fn report_reply(
         &reg.store_path.clone(),
         site,
         edge,
-        Some((rtt_ms, loss_x10)),
+        Some((rtt_ms, loss_x10, "edge")),
     ) {
         Ok(()) => "OK reported\n".to_string(),
+        Err(_) => "ERR storage\n".to_string(),
+    }
+}
+
+// ---- Đo độc lập từ controller (MEASURE/ECHO) ---------------------------
+// Edge mở kết nối mTLS như REPORT rồi gửi MEASURE; controller kiểm danh
+// tính theo vân tay chứng chỉ đã đăng ký, sau đó tự gửi 10 thử thách
+// `ECHO <seq> <nonce-hex-32>` và tự bấm giờ từng `ECHO-REPLY` khớp đúng
+// seq+nonce. Nonce ngẫu nhiên 128 bit mỗi thử thách chống giả mạo/phát
+// lại; trả lời sai nonce bị bỏ qua tới hạn 500 mili-giây của thử thách
+// đó rồi tính mất gói. Giới hạn 1 lần đo/10 giây mỗi edge (đặt chỗ
+// trước khi đo, kể cả đo hỏng) và tối đa 10 gói nhỏ mỗi lần: controller
+// không thành máy phát echo/phản xạ. Số đo là của kênh điều khiển
+// controller-edge (đường `control`, nguồn controller-measured), không
+// phải đường dữ liệu overlay/WAN; console hiển thị tách nhãn nguồn.
+const MEASURE_COUNT: u32 = 10;
+const MEASURE_TIMEOUT_MS: u64 = 500;
+const MEASURE_MIN_INTERVAL_S: u64 = 10;
+
+/// Thống kê từ các mẫu RTT micro-giây (None = mất gói): trả
+/// (rtt_ms trung bình làm tròn, jitter_x10 trung bình lệch tuyệt đối
+/// giữa hai mẫu kề nhau cùng nhận được, loss_x10). Không mẫu nào nhận
+/// được thì None — không bịa RTT cho lần đo mất toàn bộ.
+fn measure_stats(samples: &[Option<u64>]) -> Option<(u32, Option<u32>, u32)> {
+    let received: Vec<u64> = samples.iter().filter_map(|v| *v).collect();
+    if received.is_empty() || samples.is_empty() {
+        return None;
+    }
+    let mean_us = received.iter().sum::<u64>() / received.len() as u64;
+    let rtt_ms = ((mean_us + 500) / 1000).min(10_000) as u32;
+    let diffs: Vec<u64> = samples
+        .windows(2)
+        .filter_map(|w| match (w[0], w[1]) {
+            (Some(a), Some(b)) => Some(a.abs_diff(b)),
+            _ => None,
+        })
+        .collect();
+    let jitter_x10 = if diffs.is_empty() {
+        None
+    } else {
+        let mean_diff_us = diffs.iter().sum::<u64>() / diffs.len() as u64;
+        Some(((mean_diff_us + 50) / 100).min(10_000) as u32)
+    };
+    let lost = (samples.len() - received.len()) as u64;
+    let loss_x10 = (lost * 1000 / samples.len() as u64) as u32;
+    Some((rtt_ms, jitter_x10, loss_x10))
+}
+
+fn measure_reply(
+    reader: &mut BufReader<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>,
+    registry: &Arc<Mutex<Registry>>,
+    site: &str,
+    edge: &str,
+    peer_fingerprint: &Option<String>,
+) -> String {
+    // Xác thực + đặt chỗ giới hạn tần suất dưới khoá, rồi thả khoá trong
+    // lúc đo (tối đa ~5 giây) để không chặn các lệnh khác.
+    let store_path = {
+        let Some(mut reg) = lock_mutex(registry) else {
+            return "ERR storage\n".to_string();
+        };
+        let _lock = match store_lock(&reg.store_path.clone()) {
+            Ok(lock) => lock,
+            Err(_) => return "ERR storage\n".to_string(),
+        };
+        if !reload_locked(&mut reg) {
+            return "ERR storage\n".to_string();
+        }
+        let known = reg
+            .edges
+            .get(&(site.to_string(), edge.to_string()))
+            .map(|rec| rec.cert_fingerprint.is_some() && &rec.cert_fingerprint == peer_fingerprint)
+            .unwrap_or(false);
+        if !known {
+            return "ERR not-authenticated\n".to_string();
+        }
+        let now = now_unix();
+        let key = format!("{site}|{edge}");
+        if reg
+            .measure_last
+            .get(&key)
+            .is_some_and(|last| now.saturating_sub(*last) < MEASURE_MIN_INTERVAL_S)
+        {
+            return "ERR rate-limited\n".to_string();
+        }
+        if reg.measure_last.len() > 4096 {
+            reg.measure_last
+                .retain(|_, last| now.saturating_sub(*last) < MEASURE_MIN_INTERVAL_S);
+        }
+        reg.measure_last.insert(key, now);
+        reg.store_path.clone()
+    };
+    let mut samples: Vec<Option<u64>> = Vec::new();
+    let mut aborted = false;
+    for seq in 0..MEASURE_COUNT {
+        if aborted {
+            samples.push(None);
+            continue;
+        }
+        let Ok(nonce) = random_bytes::<16>() else {
+            return "ERR storage\n".to_string();
+        };
+        let nonce_hex = hex_encode(&nonce);
+        let challenge = format!("ECHO {seq} {nonce_hex}\n");
+        let expected = format!("ECHO-REPLY {seq} {nonce_hex}");
+        let start = std::time::Instant::now();
+        if reader.get_mut().write_all(challenge.as_bytes()).is_err()
+            || reader.get_mut().flush().is_err()
+        {
+            aborted = true;
+            samples.push(None);
+            continue;
+        }
+        let mut sample = None;
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed.as_millis() as u64 >= MEASURE_TIMEOUT_MS {
+                break;
+            }
+            let remaining = std::time::Duration::from_millis(MEASURE_TIMEOUT_MS) - elapsed;
+            let _ = reader.get_ref().get_ref().set_read_timeout(Some(remaining));
+            match read_bounded_line(reader, 256) {
+                Ok(Some(line)) => {
+                    if line.trim_end() == expected {
+                        sample = Some(start.elapsed().as_micros() as u64);
+                        break;
+                    }
+                    // Trả lời sai seq/nonce (giả mạo, phát lại, đến muộn
+                    // của thử thách trước): bỏ qua, chờ tiếp tới hạn.
+                }
+                Ok(None) => {
+                    aborted = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        samples.push(sample);
+    }
+    let _ = reader
+        .get_ref()
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let received = samples.iter().filter(|v| v.is_some()).count();
+    // Ghi lịch sử/seen dưới khoá sổ như REPORT; lịch sử hỏng thì báo lỗi.
+    let Some(mut reg) = lock_mutex(registry) else {
+        return "ERR storage\n".to_string();
+    };
+    let _lock = match store_lock(&store_path) {
+        Ok(lock) => lock,
+        Err(_) => return "ERR storage\n".to_string(),
+    };
+    if !reload_locked(&mut reg) {
+        return "ERR storage\n".to_string();
+    }
+    let Some((rtt_ms, jitter_x10, loss_x10)) = measure_stats(&samples) else {
+        // Mất toàn bộ: chỉ ghi lần liên lạc xác thực, không bịa số đo.
+        let _ = record_seen(&store_path, site, edge, None);
+        return "ERR measure-no-reply\n".to_string();
+    };
+    if record_history(
+        &store_path,
+        site,
+        edge,
+        "control",
+        rtt_ms,
+        jitter_x10,
+        loss_x10,
+        "controller",
+    )
+    .is_err()
+    {
+        return "ERR storage\n".to_string();
+    }
+    match record_seen(&store_path, site, edge, Some((rtt_ms, loss_x10, "controller"))) {
+        Ok(()) => format!(
+            "OK measured rtt_ms={rtt_ms} jitter_x10={} loss_x10={loss_x10} samples={MEASURE_COUNT} received={received} source=controller-measured\n",
+            jitter_x10.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+        ),
         Err(_) => "ERR storage\n".to_string(),
     }
 }
@@ -1755,12 +1991,7 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &sdwan_core::TLS_SIG_ALGS)
     }
     #[allow(deprecated)]
     fn verify_tls13_signature(
@@ -1769,18 +2000,11 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &sdwan_core::TLS_SIG_ALGS)
     }
     #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
     }
 }
 
@@ -1950,7 +2174,22 @@ fn list_site_networks_cli(store: &str) {
 }
 
 // ---- Sao lưu / khôi phục controller ------------------------------------
-// Một file sao lưu duy nhất quyền 0600, định dạng:
+// Gói mới mã hoá (bản 2): header rõ
+//   SDWANLITE-BACKUP-ENC 2
+//   kdf argon2id m=<KiB> t=<vòng> p=<luồng>
+//   cipher aes-256-gcm
+//   salt <hex 16 byte>
+//   nonce <hex 12 byte>
+// rồi ciphertext AES-256-GCM (ring) của toàn bộ gói rõ bản 1 dưới đây,
+// khoá suy từ mật khẩu bằng Argon2id (thư viện argon2), muối/nonce
+// ngẫu nhiên /dev/urandom mỗi gói, toàn bộ header là AAD nên sửa tham
+// số/muối/nonce/ciphertext đều fail-closed; sai mật khẩu và gói bị sửa
+// cho cùng một lỗi chung. Mật khẩu chỉ qua SDWAN_BACKUP_PASSWORD hoặc
+// stdin khi SDWAN_BACKUP_PASSWORD_STDIN=1, không argv/log/audit, và bị
+// xoá khỏi bộ nhớ sau khi dùng. Gói rõ bản 1 cũ vẫn verify/restore được
+// kèm cảnh báo chưa mã hoá (đường chuyển: khôi phục rồi sao lưu lại có
+// mật khẩu, xoá gói cũ theo quy trình của vận hành viên).
+// Một file sao lưu duy nhất quyền 0600, định dạng phần rõ:
 //   SDWANLITE-BACKUP 1
 //   created <unix>
 //   version <phiên bản>
@@ -1969,6 +2208,253 @@ fn list_site_networks_cli(store: &str) {
 // CLI cùng dùng khoá, không chặn tiến trình đang chạy đọc trạng thái cũ).
 const BACKUP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const BACKUP_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+const BACKUP_ENC_MAGIC: &str = "SDWANLITE-BACKUP-ENC 2";
+const BACKUP_KDF_M_KIB: u32 = 65_536;
+const BACKUP_KDF_T: u32 = 3;
+const BACKUP_KDF_P: u32 = 1;
+
+type BackupMembers = Vec<(String, Vec<u8>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackupKind {
+    Encrypted,
+    PlainLegacy,
+}
+
+impl BackupKind {
+    fn label(self) -> &'static str {
+        match self {
+            BackupKind::Encrypted => "backup-encrypted",
+            BackupKind::PlainLegacy => "backup-plain-legacy",
+        }
+    }
+}
+
+/// Xoá chuỗi secret khỏi bộ nhớ (ghi đè byte) trước khi drop.
+fn wipe_string(secret: &mut String) {
+    // SAFETY: ghi đè byte của chính chuỗi này, không đổi độ dài/UTF-8
+    // quan sát được sau đó vì chuỗi không còn được đọc.
+    unsafe {
+        for b in secret.as_mut_vec().iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn valid_backup_password(password: &str) -> bool {
+    (12..=128).contains(&password.chars().count()) && !password.chars().any(|c| c.is_control())
+}
+
+/// Lấy mật khẩu sao lưu từ env hoặc stdin (không bao giờ argv). Trả
+/// Ok(None) khi không đặt nguồn mật khẩu nào và không bắt buộc (để đọc
+/// gói rõ cũ); gói mã hoá thiếu mật khẩu sẽ bị từ chối ở decode_backup.
+fn backup_password(required: bool) -> Result<Option<String>, String> {
+    let password = if let Ok(value) = std::env::var("SDWAN_BACKUP_PASSWORD") {
+        Some(value)
+    } else if std::env::var("SDWAN_BACKUP_PASSWORD_STDIN").as_deref() == Ok("1") {
+        let mut line = String::new();
+        let n = std::io::stdin()
+            .lock()
+            .take(512)
+            .read_line(&mut line)
+            .map_err(|_| "không đọc được mật khẩu sao lưu từ stdin".to_string())?;
+        if n == 0 {
+            return Err("stdin không có mật khẩu sao lưu".to_string());
+        }
+        Some(line.trim_end_matches(['\n', '\r']).to_string())
+    } else {
+        None
+    };
+    match password {
+        Some(mut pw) => {
+            if valid_backup_password(&pw) {
+                Ok(Some(pw))
+            } else {
+                wipe_string(&mut pw);
+                Err("mật khẩu sao lưu cần 12-128 ký tự, không ký tự điều khiển".to_string())
+            }
+        }
+        None if required => Err(
+            "thiếu mật khẩu sao lưu: đặt SDWAN_BACKUP_PASSWORD hoặc SDWAN_BACKUP_PASSWORD_STDIN=1 rồi nhập qua stdin (không truyền qua argv)"
+                .to_string(),
+        ),
+        None => Ok(None),
+    }
+}
+
+fn derive_backup_key(
+    password: &str,
+    salt: &[u8],
+    m_kib: u32,
+    t: u32,
+    lanes: u32,
+) -> Result<[u8; 32], String> {
+    let params = argon2::Params::new(m_kib, t, lanes, Some(32))
+        .map_err(|_| "tham số Argon2id của gói không hợp lệ".to_string())?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|_| "không suy được khoá sao lưu".to_string())?;
+    Ok(key)
+}
+
+fn encrypt_backup(payload: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    encrypt_backup_with_params(
+        payload,
+        password,
+        BACKUP_KDF_M_KIB,
+        BACKUP_KDF_T,
+        BACKUP_KDF_P,
+    )
+}
+
+fn encrypt_backup_with_params(
+    payload: &[u8],
+    password: &str,
+    m_kib: u32,
+    t: u32,
+    lanes: u32,
+) -> Result<Vec<u8>, String> {
+    let salt = random_bytes::<16>().map_err(|_| "không đọc được /dev/urandom".to_string())?;
+    let nonce = random_bytes::<12>().map_err(|_| "không đọc được /dev/urandom".to_string())?;
+    let header = format!(
+        "{BACKUP_ENC_MAGIC}\nkdf argon2id m={m_kib} t={t} p={lanes}\ncipher aes-256-gcm\nsalt {}\nnonce {}\n",
+        hex_encode(&salt),
+        hex_encode(&nonce)
+    );
+    let mut key = derive_backup_key(password, &salt, m_kib, t, lanes)?;
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
+        .map_err(|_| "không tạo được khoá mã hoá sao lưu".to_string())?;
+    for b in key.iter_mut() {
+        // SAFETY: ghi đè khoá trong bộ nhớ của chính hàm này sau khi
+        // ring đã sao chép vào UnboundKey.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    let sealing = ring::aead::LessSafeKey::new(unbound);
+    let mut in_out = payload.to_vec();
+    sealing
+        .seal_in_place_append_tag(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(header.as_bytes()),
+            &mut in_out,
+        )
+        .map_err(|_| "không mã hoá được gói sao lưu".to_string())?;
+    let mut out = header.into_bytes();
+    out.extend_from_slice(&in_out);
+    Ok(out)
+}
+
+/// Giải mã gói bản 2. Mọi lỗi xác thực (sai mật khẩu, sửa byte, cụt gói)
+/// cho cùng một câu lỗi chung, không lộ điểm hỏng.
+fn decrypt_backup(bytes: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let generic = || "mật khẩu sai hoặc gói mã hoá hỏng/bị sửa".to_string();
+    if bytes.len() as u64 > BACKUP_MAX_TOTAL_BYTES + 64 * 1024 + 16 {
+        return Err("gói sao lưu vượt trần".to_string());
+    }
+    // Header đúng 5 dòng ASCII; phần còn lại là ciphertext nhị phân.
+    let mut pos = 0usize;
+    let mut lines: Vec<&str> = Vec::new();
+    for _ in 0..5 {
+        let Some(rel) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+            return Err(generic());
+        };
+        let line = std::str::from_utf8(&bytes[pos..pos + rel]).map_err(|_| generic())?;
+        lines.push(line);
+        pos += rel + 1;
+        if pos > 1024 {
+            return Err(generic());
+        }
+    }
+    if lines[0] != BACKUP_ENC_MAGIC || lines[2] != "cipher aes-256-gcm" {
+        return Err(generic());
+    }
+    let parse_param = |text: &str, prefix: &str| -> Option<u32> {
+        let value = text.strip_prefix(prefix)?;
+        let n: u32 = value.parse().ok()?;
+        (value == n.to_string()).then_some(n)
+    };
+    let kdf_parts: Vec<&str> = lines[1].split(' ').collect();
+    if kdf_parts.len() != 5 || kdf_parts[0] != "kdf" || kdf_parts[1] != "argon2id" {
+        return Err(generic());
+    }
+    let (Some(m_kib), Some(t), Some(lanes)) = (
+        parse_param(kdf_parts[2], "m="),
+        parse_param(kdf_parts[3], "t="),
+        parse_param(kdf_parts[4], "p="),
+    ) else {
+        return Err(generic());
+    };
+    // Trần tham số KDF: gói bị sửa không biến verify thành cạn CPU/RAM.
+    if !(8 * 1024..=128 * 1024).contains(&m_kib)
+        || !(1..=5).contains(&t)
+        || !(1..=4).contains(&lanes)
+        || u64::from(m_kib) * u64::from(t) > 384 * 1024
+    {
+        return Err("tham số Argon2id của gói ngoài trần an toàn".to_string());
+    }
+    let parse_hex = |line: &str, prefix: &str, len: usize| -> Option<Vec<u8>> {
+        let value = line.strip_prefix(prefix)?;
+        if value.len() != len * 2
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        hex_decode(value).filter(|v| v.len() == len)
+    };
+    let (Some(salt), Some(nonce)) = (
+        parse_hex(lines[3], "salt ", 16),
+        parse_hex(lines[4], "nonce ", 12),
+    ) else {
+        return Err(generic());
+    };
+    let header = &bytes[..pos];
+    let ciphertext = &bytes[pos..];
+    if ciphertext.len() <= 16 {
+        return Err(generic());
+    }
+    let mut key = derive_backup_key(password, &salt, m_kib, t, lanes)?;
+    let unbound =
+        ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key).map_err(|_| generic())?;
+    for b in key.iter_mut() {
+        // SAFETY: như encrypt: xoá bản sao khoá của hàm này.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    let opening = ring::aead::LessSafeKey::new(unbound);
+    let mut in_out = ciphertext.to_vec();
+    let nonce_arr: [u8; 12] = nonce.try_into().map_err(|_| generic())?;
+    let plain = opening
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce_arr),
+            ring::aead::Aad::from(header),
+            &mut in_out,
+        )
+        .map_err(|_| generic())?;
+    Ok(plain.to_vec())
+}
+
+/// Đọc gói sao lưu bất kỳ bản: mã hoá bản 2 (cần mật khẩu) hoặc rõ
+/// bản 1 cũ (tương thích kèm cảnh báo ở lớp CLI).
+fn decode_backup(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<(BackupMembers, BackupKind), String> {
+    if bytes.starts_with(format!("{BACKUP_ENC_MAGIC}\n").as_bytes()) {
+        let password = password.ok_or(
+            "gói sao lưu đã mã hoá: đặt SDWAN_BACKUP_PASSWORD hoặc SDWAN_BACKUP_PASSWORD_STDIN=1",
+        )?;
+        let plain = decrypt_backup(bytes, password)?;
+        Ok((parse_backup(&plain)?, BackupKind::Encrypted))
+    } else if bytes.starts_with(b"SDWANLITE-BACKUP 1\n") {
+        Ok((parse_backup(bytes)?, BackupKind::PlainLegacy))
+    } else {
+        Err("không phải gói sao lưu SDWANLITE".to_string())
+    }
+}
 
 fn backup_members(store: &str) -> Vec<(&'static str, String)> {
     vec![
@@ -2178,7 +2664,10 @@ fn parse_backup(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(members)
 }
 
-fn read_backup_file(path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn read_backup_file(
+    path: &str,
+    password: Option<&str>,
+) -> Result<(BackupMembers, BackupKind), String> {
     // Gói chứa khoá riêng: quyền rộng hơn 0600 là từ chối, không đọc tiếp.
     #[cfg(unix)]
     {
@@ -2191,14 +2680,44 @@ fn read_backup_file(path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
             return Err("gói sao lưu quyền rộng hơn 0600; siết quyền rồi thử lại".to_string());
         }
     }
-    let bytes = read_bounded_file(path, BACKUP_MAX_TOTAL_BYTES + 64 * 1024)
+    let bytes = read_bounded_file(path, BACKUP_MAX_TOTAL_BYTES + 64 * 1024 + 16)
         .map_err(|_| "không đọc được gói sao lưu (hoặc vượt trần)".to_string())?;
-    parse_backup(&bytes)
+    decode_backup(&bytes, password)
+}
+
+fn warn_plain_legacy(kind: BackupKind) {
+    if kind == BackupKind::PlainLegacy {
+        eprintln!(
+            "WARN gói sao lưu cũ chưa mã hoá (bản 1): chứa khoá riêng dạng rõ; sau khi khôi phục/kiểm chứng hãy sao lưu lại có mật khẩu và xoá gói cũ theo quy trình của vận hành viên"
+        );
+    }
 }
 
 fn backup_cli(store: &str, dest: &str) {
     require_audit_writable(store, "sao lưu");
-    let bytes = match build_backup(store) {
+    let mut password = match backup_password(true) {
+        Ok(Some(pw)) => pw,
+        Ok(None) => unreachable!("required password"),
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(2);
+        }
+    };
+    let mut plain = match build_backup(store) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            wipe_string(&mut password);
+            eprintln!("ERR sao lưu thất bại: {e}");
+            std::process::exit(1);
+        }
+    };
+    let bytes = encrypt_backup(&plain, &password);
+    for b in plain.iter_mut() {
+        // SAFETY: xoá bản rõ trong bộ nhớ của chính hàm này sau mã hoá.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    wipe_string(&mut password);
+    let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(e) => {
             eprintln!("ERR sao lưu thất bại: {e}");
@@ -2210,15 +2729,32 @@ fn backup_cli(store: &str, dest: &str) {
         eprintln!("ERR không ghi được file sao lưu (đã tồn tại?): {e}");
         std::process::exit(1);
     }
-    audit_checked_or_exit(store, "controller_backup", "backup");
-    println!("OK backup {} bytes", bytes.len());
+    audit_checked_or_exit(store, "controller_backup", BackupKind::Encrypted.label());
+    println!("OK backup-encrypted {} bytes", bytes.len());
 }
 
 fn verify_backup_cli(path: &str) {
-    match read_backup_file(path) {
-        Ok(members) => {
+    let mut password = match backup_password(false) {
+        Ok(pw) => pw,
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(2);
+        }
+    };
+    let result = read_backup_file(path, password.as_deref());
+    if let Some(pw) = password.as_mut() {
+        wipe_string(pw);
+    }
+    match result {
+        Ok((members, kind)) => {
+            warn_plain_legacy(kind);
             let total: usize = members.iter().map(|(_, b)| b.len()).sum();
-            println!("OK backup-valid {} files {} bytes", members.len(), total);
+            println!(
+                "OK backup-valid {} files {} bytes {}",
+                members.len(),
+                total,
+                kind.label()
+            );
         }
         Err(e) => {
             eprintln!("ERR gói sao lưu không hợp lệ: {e}");
@@ -2228,13 +2764,25 @@ fn verify_backup_cli(path: &str) {
 }
 
 fn restore_cli(store: &str, src: &str) {
-    let members = match read_backup_file(src) {
-        Ok(members) => members,
+    let mut password = match backup_password(false) {
+        Ok(pw) => pw,
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(2);
+        }
+    };
+    let result = read_backup_file(src, password.as_deref());
+    if let Some(pw) = password.as_mut() {
+        wipe_string(pw);
+    }
+    let (members, kind) = match result {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("ERR khôi phục bị từ chối trước khi chạm đĩa: {e}");
             std::process::exit(1);
         }
     };
+    warn_plain_legacy(kind);
     let _lock = store_lock(store).expect("lock store for restore");
     let _alock = auth::accounts_lock(store).expect("lock accounts for restore");
     let paths = backup_members(store);
@@ -2308,7 +2856,7 @@ fn restore_cli(store: &str, src: &str) {
     }
     drop(_alock);
     drop(_lock);
-    audit_checked_or_exit(store, "controller_restore", "backup");
+    audit_checked_or_exit(store, "controller_restore", kind.label());
     println!("OK restored {} files", members.len());
 }
 
@@ -2376,13 +2924,18 @@ fn console_status_json(
                         v.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
                     };
                     format!(
-                        "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\",\"state\":\"{state}\",\"last_seen_age_s\":{},\"rtt_ms\":{},\"loss_x10\":{}}}",
+                        "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\",\"state\":\"{state}\",\"last_seen_age_s\":{},\"rtt_ms\":{},\"loss_x10\":{},\"metrics_source\":{}}}",
                         json_escape(&rec.site),
                         json_escape(&rec.edge),
                         json_escape(&rec.overlay_ip),
                         age.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
                         num(entry.and_then(|e| e.rtt_ms)),
-                        num(entry.and_then(|e| e.loss_x10))
+                        num(entry.and_then(|e| e.loss_x10)),
+                        match entry.and_then(|e| e.source) {
+                            Some("controller") => "\"controller-measured\"",
+                            Some(_) => "\"edge-reported\"",
+                            None => "null",
+                        }
                     )
                 })
                 .collect::<Vec<_>>();
@@ -3742,17 +4295,15 @@ fn run_console(store: &str, addr: &str, use_tls: bool) {
         println!(
             "Chung chi console la chung chi tu ky: trinh duyet se canh bao. Chi tiep tuc khi van tay SHA-256 trong chi tiet chung chi khop dung dong console-cert-sha256 o tren; khong khop thi dung lai."
         );
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der)],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
-        )
-        .expect("console tls server config");
+        let config = rustls::ServerConfig::builder_with_provider(sdwan_core::tls_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+            )
+            .expect("console tls server config");
         Some(Arc::new(config))
     } else {
         None
@@ -3926,7 +4477,7 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("backup") => {
             let (Some(store), Some(dest)) = (args.get(2), args.get(3)) else {
-                eprintln!("dùng: backup <store> <file>");
+                eprintln!("dùng: SDWAN_BACKUP_PASSWORD=... backup <store> <file> (hoặc SDWAN_BACKUP_PASSWORD_STDIN=1)");
                 std::process::exit(2);
             };
             backup_cli(store, dest);
@@ -3934,7 +4485,7 @@ fn main() {
         }
         Some("verify-backup") => {
             let Some(path) = args.get(2) else {
-                eprintln!("dùng: verify-backup <file>");
+                eprintln!("dùng: [SDWAN_BACKUP_PASSWORD=...] verify-backup <file>");
                 std::process::exit(2);
             };
             verify_backup_cli(path);
@@ -3942,7 +4493,7 @@ fn main() {
         }
         Some("restore") => {
             let (Some(store), Some(src)) = (args.get(2), args.get(3)) else {
-                eprintln!("dùng: restore <store> <file> (dừng controller/console trước)");
+                eprintln!("dùng: [SDWAN_BACKUP_PASSWORD=...] restore <store> <file> (dừng controller/console trước)");
                 std::process::exit(2);
             };
             restore_cli(store, src);
@@ -3978,17 +4529,15 @@ fn main() {
     println!("cert-sha256 {}", sha256_hex(&cert_der));
     let signing_seed = Arc::new(load_or_create_signing_seed(store));
     println!("config-pubkey {}", signing_public_key_hex(&signing_seed.0));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .with_client_cert_verifier(Arc::new(AcceptAnyClientCert))
-    .with_single_cert(
-        vec![rustls::pki_types::CertificateDer::from(cert_der)],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
-    )
-    .expect("tls server config");
+    let config = rustls::ServerConfig::builder_with_provider(sdwan_core::tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_client_cert_verifier(Arc::new(AcceptAnyClientCert))
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .expect("tls server config");
     let config = Arc::new(config);
     let registry = Arc::new(Mutex::new(Registry::load(store)));
     let listener = TcpListener::bind(addr).expect("bind controller");
@@ -4087,24 +4636,28 @@ mod tests {
             unix: now - 10,
             rtt_ms: Some(40),
             loss_x10: Some(2),
+            source: Some("edge"),
         };
         assert_eq!(seen_state(Some(&ok), now), ("ok", Some(10)));
         let slow = SeenEntry {
             unix: now - 10,
             rtt_ms: Some(150),
             loss_x10: Some(0),
+            source: Some("edge"),
         };
         assert_eq!(seen_state(Some(&slow), now).0, "degraded");
         let lossy = SeenEntry {
             unix: now - 10,
             rtt_ms: Some(40),
             loss_x10: Some(20),
+            source: Some("edge"),
         };
         assert_eq!(seen_state(Some(&lossy), now).0, "degraded");
         let stale = SeenEntry {
             unix: now - 301,
             rtt_ms: Some(40),
             loss_x10: Some(0),
+            source: Some("edge"),
         };
         assert_eq!(seen_state(Some(&stale), now), ("lost", Some(301)));
         // Đồng hồ lệch (seen ở tương lai) không thành mất kết nối.
@@ -4112,10 +4665,18 @@ mod tests {
             unix: now + 60,
             rtt_ms: None,
             loss_x10: None,
+            source: None,
         };
         assert_eq!(seen_state(Some(&future), now), ("ok", Some(0)));
         // Parse seen: dạng chuẩn nhận, dạng lạ/trùng/vượt trần từ chối.
         assert!(parse_seen("hub\tedge-1\t9990\t40\t2\n").is_ok());
+        // Nguồn đo: file cũ 5 trường = edge, 6 trường controller nhận,
+        // nguồn lạ bị từ chối.
+        let seen = parse_seen("hub\tedge-1\t9990\t40\t2\n").unwrap();
+        assert_eq!(seen.values().next().unwrap().source, Some("edge"));
+        let seen = parse_seen("hub\tedge-1\t9990\t40\t2\tcontroller\n").unwrap();
+        assert_eq!(seen.values().next().unwrap().source, Some("controller"));
+        assert!(parse_seen("hub\tedge-1\t9990\t40\t2\tla\n").is_err());
         assert!(parse_seen("hub\tedge-1\t9990\t-\t-\n").is_ok());
         assert!(parse_seen("hub\tedge-1\t9990\t040\t2\n").is_err());
         assert!(parse_seen("hub\tedge-1\t9990\t10001\t2\n").is_err());
@@ -4157,6 +4718,9 @@ mod tests {
             "Đường đang chậm",
             "aria-live=\"assertive\"",
             "Chất lượng đường 7 ngày qua",
+            "Nguồn đo",
+            "Controller tự đo",
+            "Edge tự báo",
             "Chưa có số đo nào trong 7 ngày qua",
             "lần đo",
         ] {
@@ -4584,7 +5148,21 @@ mod tests {
         );
         let entries = parse_history(&text).unwrap();
         assert_eq!(entries.len(), 4);
-        assert_eq!(render_history(&entries), text);
+        // File cũ 7 trường: nguồn mặc định edge tự báo, ghi lại thành 8 trường.
+        assert!(entries.iter().all(|e| e.source == "edge"));
+        assert_eq!(render_history(&entries), text.replace("\n", "\tedge\n"));
+        // Nguồn đo tách nhóm SLA: mẫu controller không trộn mẫu edge.
+        let mixed = format!("{}\thub\tedge-1\tcontrol\t5\t10\t0\tcontroller\n", now - 30) + &text;
+        let mixed_json = sla_json(Some(&mixed), now);
+        assert!(
+            mixed_json.contains("\"source\":\"controller-measured\""),
+            "{mixed_json}"
+        );
+        assert!(
+            mixed_json.contains("\"source\":\"edge-reported\""),
+            "{mixed_json}"
+        );
+        assert!(parse_history("1\thub\tedge-1\twan\t40\t-\t0\tla\n").is_err());
         let json = sla_json(Some(&text), now);
         // wan-main: 1/2 đạt = 50.0%, mẫu số hiện rõ; jitter chỉ tính mẫu có số.
         assert!(
@@ -4618,6 +5196,7 @@ mod tests {
             rtt_ms: rtt,
             jitter_x10: None,
             loss_x10: 0,
+            source: "edge",
         };
         let pruned = prune_history(
             vec![
@@ -4640,16 +5219,42 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("reg.tsv").to_string_lossy().to_string();
         for i in 0..32 {
-            record_history(&store, "hub", "edge-1", &format!("wan-{i}"), 40, None, 0).unwrap();
+            record_history(
+                &store,
+                "hub",
+                "edge-1",
+                &format!("wan-{i}"),
+                40,
+                None,
+                0,
+                "edge",
+            )
+            .unwrap();
         }
         assert!(
-            record_history(&store, "hub", "edge-1", "wan-32", 40, None, 0).is_err(),
+            record_history(&store, "hub", "edge-1", "wan-32", 40, None, 0, "edge").is_err(),
             "đường thứ 33 phải bị từ chối"
         );
         // Đường đã có và edge khác vẫn báo được.
-        assert!(record_history(&store, "hub", "edge-1", "wan-0", 41, None, 0).is_ok());
-        assert!(record_history(&store, "hub", "edge-2", "wan-32", 40, None, 0).is_ok());
+        assert!(record_history(&store, "hub", "edge-1", "wan-0", 41, None, 0, "edge").is_ok());
+        assert!(record_history(&store, "hub", "edge-2", "wan-32", 40, None, 0, "edge").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measure_stats_rtt_jitter_loss_and_all_lost() {
+        // 4 mẫu: 10ms, 12ms, mất, 11ms -> rtt trung bình 11ms,
+        // jitter chỉ cặp kề (10,12) = 2,0ms = 20 phần mười, mất 25%.
+        let samples = [Some(10_000), Some(12_000), None, Some(11_000)];
+        assert_eq!(measure_stats(&samples), Some((11, Some(20), 250)));
+        // Một mẫu: không jitter, không mất gói; loopback dưới 0,5ms = 0.
+        assert_eq!(measure_stats(&[Some(200)]), Some((0, None, 0)));
+        // Mất toàn bộ/trống: không bịa số.
+        assert_eq!(measure_stats(&[None, None]), None);
+        assert_eq!(measure_stats(&[]), None);
+        // Trần lịch sử: RTT/jitter khổng lồ bị kẹp trong trần parse.
+        let (rtt, jitter, loss) = measure_stats(&[Some(60_000_000), Some(0)]).unwrap();
+        assert!(rtt <= 10_000 && jitter.unwrap() <= 10_000 && loss == 0);
     }
 
     #[test]
@@ -4706,6 +5311,54 @@ mod tests {
         let sum = sha256_hex(&no_reg);
         no_reg.extend_from_slice(format!("END {sum}\n").as_bytes());
         assert!(parse_backup(&no_reg).is_err());
+        // Mã hoá bản 2 (tham số KDF nhẹ cho test, trong trần parse):
+        // roundtrip, sai mật khẩu, sửa ciphertext/header, cụt gói đều
+        // fail-closed; gói rõ cũ vẫn đọc được với nhãn plain-legacy.
+        let pw = "mat-khau-sao-luu-lab-123";
+        let sealed = encrypt_backup_with_params(&bytes, pw, 8 * 1024, 1, 1).unwrap();
+        assert!(sealed.starts_with(format!("{BACKUP_ENC_MAGIC}\n").as_bytes()));
+        assert!(
+            !sealed.windows(4).any(|w| w == b"hub\t"),
+            "ciphertext còn lộ nội dung rõ"
+        );
+        let (opened, kind) = decode_backup(&sealed, Some(pw)).unwrap();
+        assert_eq!(kind, BackupKind::Encrypted);
+        assert_eq!(opened.len(), members.len());
+        assert!(decode_backup(&sealed, None).is_err(), "thiếu mật khẩu");
+        assert!(decode_backup(&sealed, Some("sai-mat-khau-dai-123")).is_err());
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(
+            decode_backup(&tampered, Some(pw)).is_err(),
+            "sửa ciphertext"
+        );
+        let mut tampered = sealed.clone();
+        let pos = tampered.windows(5).position(|w| w == b"salt ").unwrap() + 5;
+        tampered[pos] = if tampered[pos] == b'a' { b'b' } else { b'a' };
+        assert!(decode_backup(&tampered, Some(pw)).is_err(), "sửa salt/AAD");
+        let mut tampered = sealed.clone();
+        let pos = tampered.windows(2).position(|w| w == b"m=").unwrap() + 2;
+        tampered[pos] = b'9';
+        assert!(
+            decode_backup(&tampered, Some(pw)).is_err(),
+            "sửa tham số KDF/AAD"
+        );
+        assert!(
+            decode_backup(&sealed[..sealed.len() - 8], Some(pw)).is_err(),
+            "cụt gói"
+        );
+        assert!(
+            decode_backup(&sealed[..40], Some(pw)).is_err(),
+            "cụt header"
+        );
+        // Hai lần mã hoá cùng nội dung: salt/nonce ngẫu nhiên nên khác nhau.
+        let sealed2 = encrypt_backup_with_params(&bytes, pw, 8 * 1024, 1, 1).unwrap();
+        assert_ne!(sealed, sealed2);
+        let (_, kind) = decode_backup(&bytes, None).unwrap();
+        assert_eq!(kind, BackupKind::PlainLegacy);
+        assert!(!valid_backup_password("ngan"));
+        assert!(valid_backup_password(pw));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

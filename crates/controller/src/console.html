@@ -106,6 +106,7 @@
     vertical-align:top}
   th{background:var(--surface-2);font-size:14px}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  table.sla td:nth-child(-n+3){white-space:nowrap}
   .table-scroll{overflow-x:auto;border-radius:16px}
   table.users th:first-child{width:55%}
   .empty{background:var(--surface);border:1px dashed var(--border);border-radius:16px;
@@ -148,7 +149,7 @@
     table{font-size:15px}
     .form-row{grid-template-columns:1fr}
     table.real{min-width:540px}
-    table.sla{min-width:640px}
+    table.sla{min-width:720px}
     .auth-box{margin-top:24px}
   }
 </style>
@@ -550,6 +551,7 @@
         "Đường truyền đang chậm hoặc mất gói ("+ageText(e.last_seen_age_s)+
           (e.rtt_ms!==null&&e.rtt_ms!==undefined?"; độ trễ "+e.rtt_ms+" mili-giây":"")+
           (e.loss_x10!==null&&e.loss_x10!==undefined?"; mất gói "+(e.loss_x10/10).toString().replace(".",",")+"%":"")+
+          (e.metrics_source==="controller-measured"?"; controller tự đo":e.metrics_source==="edge-reported"?"; thiết bị tự báo":"")+
           "). Hệ thống vẫn giữ kết nối, nhưng thoại có thể kém rõ.":
         "Chưa thấy chi nhánh liên lạc lần nào kể từ khi hệ thống khởi động, nên chưa biết đường truyền tốt hay xấu.";
       li.appendChild(el("p",detail));
@@ -575,7 +577,7 @@
     if(!paths.length){
       var empty=el("div");empty.className="empty";
       empty.appendChild(el("strong","Chưa có số đo nào trong 7 ngày qua"));
-      empty.appendChild(el("span","Khi thiết bị tại chi nhánh báo số đo đường truyền, tỉ lệ đạt yêu cầu sẽ hiện tại đây kèm số lần đo."));
+      empty.appendChild(el("span","Khi thiết bị tại chi nhánh báo số đo, hoặc controller tự đo kênh điều khiển, tỉ lệ đạt yêu cầu sẽ hiện tại đây kèm số lần đo và nguồn đo."));
       body.appendChild(empty);return;
     }
     var from=new Date(sla.from_unix*1000).toLocaleDateString("vi-VN");
@@ -583,11 +585,11 @@
     body.appendChild(el("p","Khoảng thời gian: "+from+" đến "+to+"."));
     var scroll=el("div");scroll.className="table-scroll";
     var table=el("table");table.className="sla";
-    table.appendChild(el("caption","Tỉ lệ đạt yêu cầu theo chi nhánh và đường truyền"));
+    table.appendChild(el("caption","Tỉ lệ đạt yêu cầu theo chi nhánh, đường truyền và nguồn đo"));
     var thead=el("thead");var hrow=el("tr");
-    ["Chi nhánh","Đường","Đạt yêu cầu","Độ trễ trung bình","Chao đảo trung bình","Mất gói trung bình"]
+    ["Chi nhánh","Đường","Nguồn đo","Đạt yêu cầu","Độ trễ trung bình","Chao đảo trung bình","Mất gói trung bình"]
     .forEach(function(h,i){
-      var th=el("th",h);th.scope="col";if(i>=2){th.className="num";}
+      var th=el("th",h);th.scope="col";if(i>=3){th.className="num";}
       hrow.appendChild(th);
     });
     thead.appendChild(hrow);table.appendChild(thead);
@@ -595,7 +597,8 @@
     paths.forEach(function(p){
       var row=el("tr");
       row.appendChild(el("td",p.site+" · "+p.edge));
-      row.appendChild(el("td",p.path==="-"?"Chưa đặt tên":p.path));
+      row.appendChild(el("td",p.path==="-"?"Chưa đặt tên":p.path==="control"?"Kênh điều khiển":p.path));
+      row.appendChild(el("td",p.source==="controller-measured"?"Controller tự đo":"Edge tự báo"));
       var slaCell=el("td",num1(p.sla_percent)+"% ("+p.ok_samples+"/"+p.samples+" lần đo)");
       slaCell.className="num";row.appendChild(slaCell);
       [num1(p.avg_rtt_ms)+" mili-giây",

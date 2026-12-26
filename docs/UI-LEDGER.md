@@ -79,3 +79,23 @@ thoại), mục tiêu chạm <44px: 0.
 
 Chưa kiểm: trình đọc màn hình thật, điện thoại thật, người dùng thật;
 mắt người dùng cuối vẫn là cổng cuối.
+
+## Đợt sao lưu mã hoá + đo độc lập (0.8.0, 2026-12-26)
+
+Ảnh chụp lại bằng Chromium headless trên máy lab từ console release
+thật: lab 3 chi nhánh (hub thông suốt, branch-a đường đang chậm,
+branch-b mất kết nối), lịch sử đo lab gồm mẫu edge tự báo (hub
+wan-main 10, branch-a wan-main 10, wan-backup 1) và mẫu controller
+tự đo (hub kênh điều khiển 3, gồm 1 lần MEASURE thật), tạo admin qua
+API thật, chụp dashboard toàn trang rồi đăng xuất chụp đăng nhập;
+desktop viewport 1280px + điện thoại 390px, sáng + tối, 8 ảnh tổng
+807.394 byte sau nén bảng màu. Không tràn ngang trang (scrollWidth
+390 ở điện thoại), mục tiêu chạm <44px: 0.
+
+| # | Điểm kiểm | Kết quả | Đã sửa |
+|---|---|---|---|
+| 31 | Bảng SLA thêm cột "Nguồn đo": Controller tự đo (kênh điều khiển) tách khỏi Edge tự báo, caption nêu nguồn đo, cảnh báo ghi nguồn số đo | Đạt, xem ảnh desktop sáng/tối; hai nguồn không trộn mẫu số | Cột chi nhánh/đường/nguồn không xuống dòng (nowrap) sau ảnh đầu bị vỡ "Controller tự / đo" |
+| 32 | Bảng SLA 7 cột điện thoại 390px | Bảng tối thiểu 720px cuộn ngang trong khung, trang không tràn ngang; cột nguồn thấy một phần, cuộn để xem đủ như bảng chi nhánh thật | table.sla min-width 640px → 720px |
+
+Chưa kiểm: trình đọc màn hình thật, điện thoại thật, người dùng thật;
+mắt người dùng cuối vẫn là cổng cuối.

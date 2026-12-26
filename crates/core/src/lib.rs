@@ -2,6 +2,60 @@
 //! nghiệp vụ và thuật toán chọn đường. Thuần logic, không I/O, để kiểm
 //! chứng bằng test và dùng chung cho edge lẫn controller.
 
+//! Provider TLS thu hẹp dùng chung: chứng chỉ của SDWANLITE đều là
+//! ECDSA P-256 tự sinh và hai đầu kênh điều khiển đều của SDWANLITE,
+//! console phục vụ trình duyệt hiện đại, nên chỉ giữ TLS 1.3 +
+//! AES-128-GCM-SHA256 + X25519 + xác minh ECDSA P-256/SHA-256. Bỏ
+//! RSA/Ed25519/P-384/ChaCha/AES-256 khỏi binary (nhỏ hơn, ít bề mặt
+//! thuật toán); khoá riêng không phải ECDSA sẽ bị từ chối khi nạp.
+
+use std::sync::Arc;
+
+/// Thuật toán xác minh chữ ký TLS duy nhất được chấp nhận.
+pub const TLS_SIG_ALGS: rustls::crypto::WebPkiSupportedAlgorithms =
+    rustls::crypto::WebPkiSupportedAlgorithms {
+        all: &[webpki::ring::ECDSA_P256_SHA256],
+        mapping: &[(
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[webpki::ring::ECDSA_P256_SHA256],
+        )],
+    };
+
+#[derive(Debug)]
+struct RingRandom;
+
+impl rustls::crypto::SecureRandom for RingRandom {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+        use ring::rand::SecureRandom as _;
+        ring::rand::SystemRandom::new()
+            .fill(buf)
+            .map_err(|_| rustls::crypto::GetRandomFailed)
+    }
+}
+
+#[derive(Debug)]
+struct RingKeys;
+
+impl rustls::crypto::KeyProvider for RingKeys {
+    fn load_private_key(
+        &self,
+        key_der: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        rustls::crypto::ring::sign::any_ecdsa_type(&key_der)
+    }
+}
+
+/// Provider TLS của SDWANLITE (thu hẹp như ghi ở đầu file).
+pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256],
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        signature_verification_algorithms: TLS_SIG_ALGS,
+        secure_random: &RingRandom,
+        key_provider: &RingKeys,
+    })
+}
+
 /// Số đo chất lượng một đường truyền tại một thời điểm.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathMetrics {
@@ -1581,6 +1635,19 @@ mod phase4_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_provider_is_narrowed_to_one_suite_group_and_scheme() {
+        let provider = tls_provider();
+        assert_eq!(provider.cipher_suites.len(), 1);
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(provider.signature_verification_algorithms.all.len(), 1);
+        assert_eq!(provider.signature_verification_algorithms.mapping.len(), 1);
+        assert_eq!(
+            provider.signature_verification_algorithms.mapping[0].0,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+        );
+    }
 
     fn path(id: &str, latency: f64, jitter: f64, loss: f64, mbps: f64, up: bool) -> Path {
         Path {

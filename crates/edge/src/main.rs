@@ -16,6 +16,13 @@
 //!   dựng WireGuard đầy đủ ghi ở `<state_dir>/wg0.conf` (0600). Gói cũ
 //!   không SITE vẫn áp dạng overlay. Health fail = giữ nguyên bản đang
 //!   chạy lẫn wg0.conf.
+//! - `report ...` — edge tự báo số đo đường (REPORT, nguồn edge-reported).
+//! - `measure <controller> <cert-sha256> <site> <edge> <identity_cert>
+//!   <identity_key>` — controller tự đo kênh điều khiển: edge chỉ trả
+//!   lời thử thách ECHO nonce trên kết nối mTLS đã ghim chứng chỉ mà
+//!   chính nó mở (tối đa 20 thử thách, nonce cố định 32 hex, không
+//!   phản xạ payload tuỳ ý), controller bấm giờ và ghi nguồn
+//!   controller-measured.
 //! - `render-config-file <file> <site> <edge> <pubkey> <wgkey>` — kiểm chữ
 //!   ký + health ngữ nghĩa rồi in cấu hình WireGuard, không đổi trạng thái.
 
@@ -141,6 +148,21 @@ fn main() {
             if !lines.iter().any(|l| l == "OK reported") {
                 std::process::exit(1);
             }
+        }
+        Some("measure") => {
+            // measure <controller> <cert-sha256> <site> <edge> <identity_cert> <identity_key>
+            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(cert), Some(ikey)) = (
+                args.get(2),
+                args.get(3),
+                args.get(4),
+                args.get(5),
+                args.get(6),
+                args.get(7),
+            ) else {
+                eprintln!("dùng: measure <controller> <cert-sha256> <site> <edge> <identity_cert> <identity_key>");
+                std::process::exit(2);
+            };
+            measure(ctrl, pin, site, edge, cert, ikey);
         }
         Some("wg-config") => {
             // wg-config <controller> <cert-sha256> <site> <edge> <private_key_file> <identity_cert> <identity_key>
@@ -327,7 +349,7 @@ fn main() {
             health(age, rx, tx);
         }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | render-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
+            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | report ... | measure ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | render-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
     }
@@ -479,12 +501,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &sdwan_core::TLS_SIG_ALGS)
     }
 
     fn verify_tls13_signature(
@@ -493,18 +510,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &sdwan_core::TLS_SIG_ALGS)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
     }
 }
 
@@ -565,13 +575,12 @@ fn load_or_create_identity(cert_path: &str, key_path: &str) -> (Vec<u8>, Vec<u8>
 }
 
 #[allow(deprecated)]
-fn controller_command(
+fn connect_controller(
     ctrl: &str,
     pin_sha256_hex: &str,
     identity_cert: &str,
     identity_key: &str,
-    command: &str,
-) -> Vec<String> {
+) -> BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     if !valid_signing_public_key_hex(&pin_sha256_hex.to_ascii_lowercase()) {
         eprintln!("ERR vân tay chứng chỉ controller phải là hex 64 ký tự");
         std::process::exit(2);
@@ -583,29 +592,37 @@ fn controller_command(
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let (cert_der, key_der) = load_or_create_identity(identity_cert, identity_key);
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .dangerous()
-    .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
-        expected_sha256_hex: pin_sha256_hex.to_string(),
-    }))
-    .with_client_auth_cert(
-        vec![rustls::pki_types::CertificateDer::from(cert_der)],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
-    )
-    .expect("client auth cert");
+    let config = rustls::ClientConfig::builder_with_provider(sdwan_core::tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
+            expected_sha256_hex: pin_sha256_hex.to_string(),
+        }))
+        .with_client_auth_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+        )
+        .expect("client auth cert");
     let server_name =
         rustls::pki_types::ServerName::try_from("sdwan-controller").expect("server name");
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
         .expect("tls client");
-    let mut stream = rustls::StreamOwned::new(conn, tcp);
-    stream
+    BufReader::new(rustls::StreamOwned::new(conn, tcp))
+}
+
+fn controller_command(
+    ctrl: &str,
+    pin_sha256_hex: &str,
+    identity_cert: &str,
+    identity_key: &str,
+    command: &str,
+) -> Vec<String> {
+    let mut reader = connect_controller(ctrl, pin_sha256_hex, identity_cert, identity_key);
+    reader
+        .get_mut()
         .write_all(format!("{command}\n").as_bytes())
         .expect("send command");
-    let mut reader = BufReader::new(stream);
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
     loop {
@@ -635,6 +652,74 @@ fn controller_command(
         }
     }
     lines
+}
+
+/// Đo độc lập từ controller: gửi MEASURE trên mTLS đã ghim chứng chỉ,
+/// rồi chỉ trả lời thử thách `ECHO <seq> <nonce>` đúng dạng chuẩn
+/// (seq tăng dần, nonce đúng 32 hex thường, tối đa 20 thử thách) bằng
+/// `ECHO-REPLY <seq> <nonce>` cùng kích thước. Không phản xạ nội dung
+/// tuỳ ý, không nhận lệnh đo từ nguồn nào khác ngoài kết nối này.
+fn measure(ctrl: &str, pin: &str, site: &str, edge: &str, cert: &str, ikey: &str) {
+    let mut reader = connect_controller(ctrl, pin, cert, ikey);
+    reader
+        .get_mut()
+        .write_all(format!("MEASURE {site} {edge}\n").as_bytes())
+        .expect("send MEASURE");
+    let mut challenges = 0u32;
+    let mut last_seq: Option<u32> = None;
+    loop {
+        let mut buf = Vec::new();
+        match reader.by_ref().take(1025).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => {
+                eprintln!("ERR controller đóng kết nối khi đang đo");
+                std::process::exit(1);
+            }
+            Ok(_) if buf.len() > 1024 => {
+                eprintln!("ERR dòng đo vượt trần kích thước");
+                std::process::exit(1);
+            }
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.as_slice() {
+            ["ECHO", seq, nonce] => {
+                challenges += 1;
+                let seq_ok = parse_strict_u64(seq).is_some_and(|n| n <= 999);
+                let nonce_ok = nonce.len() == 32
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                let seq_num: u32 = seq.parse().unwrap_or(u32::MAX);
+                if challenges > 20
+                    || !seq_ok
+                    || !nonce_ok
+                    || last_seq.is_some_and(|last| seq_num <= last)
+                {
+                    eprintln!("ERR thử thách đo không hợp lệ");
+                    std::process::exit(1);
+                }
+                last_seq = Some(seq_num);
+                reader
+                    .get_mut()
+                    .write_all(format!("ECHO-REPLY {seq} {nonce}\n").as_bytes())
+                    .expect("send ECHO-REPLY");
+                let _ = reader.get_mut().flush();
+            }
+            _ if line.starts_with("OK measured") => {
+                println!("{line}");
+                return;
+            }
+            _ if line.starts_with("ERR") => {
+                println!("{line}");
+                std::process::exit(1);
+            }
+            _ => {
+                eprintln!("ERR phản hồi đo không nhận dạng được");
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
