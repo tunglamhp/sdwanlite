@@ -216,6 +216,53 @@ test ! -e "$STORE2.signing.key.prev"
 ./target/debug/sdwan-controller revoke-signing-key "$STORE2" >"$TMP/revoke.log"
 grep -q 'new-pubkey' "$TMP/revoke.log"
 test ! -e "$STORE2.signing.key.prev"
+# Hồi quy QC Phase 2: rotate (prev=A, cur=B) rồi revoke khi còn .prev
+# (cur=C) phải purge .prev; rollback sau đó bị từ chối và không hồi
+# sinh được A hay B.
+STORE3="$TMP/reg3.tsv"
+KEY3_A="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+./target/debug/sdwan-controller rotate-signing-key "$STORE3" >/dev/null
+KEY3_B="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+test -f "$STORE3.signing.key.prev"
+./target/debug/sdwan-controller revoke-signing-key "$STORE3" >"$TMP/revoke3.log"
+KEY3_C="$(./target/debug/sdwan-controller signing-pubkey "$STORE3")"
+test "$KEY3_C" != "$KEY3_A"
+test "$KEY3_C" != "$KEY3_B"
+grep -q "^old $KEY3_B\$" "$STORE3.signing-rotation.txt"
+grep -q '^kind revoke-old$' "$STORE3.signing-rotation.txt"
+test ! -e "$STORE3.signing.key.prev"
+if ./target/debug/sdwan-controller rollback-signing-key "$STORE3" 2>/dev/null; then
+  echo "FAIL: rollback sau revoke khi từng có .prev vẫn được" >&2; exit 1
+fi
+test "$(./target/debug/sdwan-controller signing-pubkey "$STORE3")" = "$KEY3_C"
+grep -q 'signing_key_revoke' "$STORE3.audit.log"
+# Audit fail-closed: audit log không ghi được (là thư mục) thì
+# rotate/revoke/recover-admin bị từ chối TRƯỚC khi đổi trạng thái.
+STORE4="$TMP/reg4.tsv"
+KEY4="$(./target/debug/sdwan-controller signing-pubkey "$STORE4")"
+mkdir "$STORE4.audit.log"
+if ./target/debug/sdwan-controller rotate-signing-key "$STORE4" 2>/dev/null; then
+  echo "FAIL: rotate khi audit không ghi được vẫn được" >&2; exit 1
+fi
+if ./target/debug/sdwan-controller revoke-signing-key "$STORE4" 2>/dev/null; then
+  echo "FAIL: revoke khi audit không ghi được vẫn được" >&2; exit 1
+fi
+test "$(./target/debug/sdwan-controller signing-pubkey "$STORE4")" = "$KEY4"
+test ! -e "$STORE4.signing.key.prev"
+if SDWAN_RECOVERY_PASSWORD=lab-recovery-failclosed-1 ./target/debug/sdwan-controller recover-admin "$STORE4" admin 2>/dev/null; then
+  echo "FAIL: recover-admin khi audit không ghi được vẫn được" >&2; exit 1
+fi
+test ! -e "$STORE4.auth.tsv"
+rmdir "$STORE4.audit.log"
+# Sổ cụt thiếu #codes/#config-version bị từ chối khi nạp (issue-code);
+# file rỗng khởi tạo vẫn hợp lệ.
+STORE5="$TMP/reg5.tsv"
+printf 'hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n' >"$STORE5"
+if ./target/debug/sdwan-controller issue-code "$STORE5" hub edge-1 2>/dev/null; then
+  echo "FAIL: sổ cụt thiếu mục vẫn nạp được" >&2; exit 1
+fi
+: >"$STORE5"
+./target/debug/sdwan-controller issue-code "$STORE5" hub edge-1 >/dev/null
 # Đổi danh tính edge bắt buộc mã mới: không mã bị từ chối (đã kiểm ở trên),
 # có mã mới thì đổi được và ghi audit identity-changed, rồi đổi lại như cũ.
 CODE5="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"

@@ -32,8 +32,15 @@ Phase 2 an toàn, vẫn là bản lab, chưa pilot mạng thật.
   `scripts/pentest-lab.sh` PASS toàn bộ vòng này, phát hiện đã sửa
   trong vòng kèm mức độ.
 - Dung lượng release+strip: edge 1.458.528 → 1.500.512 B, controller
-  1.553.768 → 1.600.344 B, vẫn trong ngân sách Phase 1
+  1.553.768 → 1.601.920 B (đo lại sau vòng sửa QC Phase 2), vẫn trong ngân sách Phase 1
   (1.560.000/1.665.000 B), không nới ngân sách.
+
+- Vòng sửa QC độc lập Phase 2 (2026-12-26): revoke khoá ký purge luôn
+  `.prev` còn sót (rollback sau revoke không hồi sinh khoá cũ), audit
+  thao tác nhạy cảm fail-closed, sổ cụt fail-closed, neo tin cậy đúng
+  một khoá active, ngân sách dung lượng luôn build trước khi đo, CI
+  verify đồng bộ vào cây. Bằng chứng: test 50/0, verify 9/9, LAB PASS,
+  pentest-lab 20/20 + console 23/23 trên máy vận hành.
 
 Chưa có / chưa chứng minh: pentest độc lập ngoài đội, pháp lý dữ liệu,
 áp overlay/QoS lên interface thật, pilot mạng thật (vẫn BLOCK).

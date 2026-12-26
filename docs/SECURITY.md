@@ -59,7 +59,10 @@
   thiết lập admin đầu tiên, tạo tài khoản, đổi quyền, đổi/đặt lại mật khẩu,
   xoá tài khoản, đăng xuất, đăng ký/đổi danh tính edge, xoay/thu hồi/
   rollback khoá ký, khôi phục admin. Không ghi mật khẩu hay token vào
-  audit log, có kiểm chứng trong lab-test.
+  audit log, có kiểm chứng trong lab-test. Thao tác nhạy cảm qua file
+  máy chủ (xoay/thu hồi/rollback/purge khoá ký, khôi phục admin) audit
+  fail-closed: kiểm tra audit ghi được trước khi đổi trạng thái, ghi
+  audit lỗi sau thao tác là thoát khác 0 không tuyên bố thành công.
 - Khôi phục mất admin duy nhất qua truy cập file máy chủ:
   `SDWAN_RECOVERY_PASSWORD=... recover-admin <store> <username>` đặt lại
   một tài khoản thành admin (mật khẩu không qua argv), ghi audit
@@ -78,7 +81,14 @@
 - Xoay/thu hồi khoá ký (lab đã chứng minh): `rotate-signing-key` giữ
   khoá cũ dự phòng `.prev` (0600) để rollback bằng
   `rollback-signing-key`, `purge-previous-signing-key` xoá dự phòng khi
-  mọi edge đã nhận khoá mới, `revoke-signing-key` không giữ dự phòng.
+  mọi edge đã nhận khoá mới, `revoke-signing-key` không giữ dự phòng và
+  purge luôn `.prev` còn sót từ lần rotate trước trong cùng giao dịch
+  (chọn purge tự động thay vì từ chối chờ purge thủ công, để không kéo
+  dài cửa sổ khoá nghi lộ còn active; purge lỗi thì abort trước khi cài
+  khoá mới). Sau revoke, `rollback-signing-key` không còn `.prev` nên
+  bị từ chối — không hồi sinh được khoá trước lần rotate hay khoá đã
+  thu hồi. Hồi quy đúng chuỗi rotate→revoke→rollback có trong
+  `scripts/lab-test.sh` và `scripts/pentest-lab.sh`.
   Cả hai phát tuyên bố xoay khoá do khoá cũ ký; edge chỉ nhận khoá mới
   qua `trust-rotate` khi khoá cũ đang active ký tuyên bố khớp, khoá cũ
   thành superseded (chỉ kiểm rollback) hoặc revoked (chặn mọi gói kể
@@ -86,7 +96,11 @@
   cục bộ qua `trust-revoke`, không thu hồi được khoá active cuối cùng.
 - Sổ đăng ký validate ngữ nghĩa khi nạp (fail-closed): tên/khoá/vân
   tay/endpoint dạng chuẩn, IP overlay dạng chuẩn trong dải, không trùng
-  site/edge/IP/khoá/vân tay/mã chờ, thứ tự mục cố định. Đăng ký lại/đổi
+  site/edge/IP/khoá/vân tay/mã chờ, thứ tự mục cố định; sổ cụt thiếu
+  `#codes`/`#config-version`/số phiên bản bị từ chối (file rỗng khởi
+  tạo lần đầu vẫn hợp lệ). Sổ neo tin cậy của edge ép đúng một khoá
+  active khi nạp. Ngân sách dung lượng trong verify tự build release
+  khi thiếu binary, build lỗi là FAIL — không bỏ qua im lặng. Đăng ký lại/đổi
   danh tính bắt buộc mã một lần mới; khoá/vân tay thuộc edge khác bị từ
   chối. Mutex poison fail-closed. Khoá identity/TLS tạo 0600 ngay từ
   đầu. Tmp ghi nguyên tử duy nhất và dọn khi lỗi.
