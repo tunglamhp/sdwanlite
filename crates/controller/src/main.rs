@@ -1049,7 +1049,7 @@ fn run_console(store: &str, addr: &str) {
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
     println!(
-        "sdwanlite console {} (chi doc, lab) http://{addr}/",
+        "SDWANLITE console {} (chi doc, lab) http://{addr}/",
         env!("CARGO_PKG_VERSION")
     );
     if !loopback {

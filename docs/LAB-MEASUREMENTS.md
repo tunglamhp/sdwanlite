@@ -11,7 +11,7 @@ thiết bị thật hay cuộc gọi thật.
   delay, jitter, mất gói, băng thông tuần tự hoá, seed cố định cho từng
   lần lặp. Không đổi cấu hình mạng của máy đo, chỉ dùng loopback.
 - Luồng thoại giả lập: UDP 50 gói/giây, gói 160 byte, đi qua bộ chọn
-  đường thật của sdwanlite (làm mượt EWMA, biên chuyển đường 15,
+  đường thật của SDWANLITE (làm mượt EWMA, biên chuyển đường 15,
   xác nhận 3 lần đo, nhịp đo 100ms). Số đo đường lấy từ gói probe echo
   qua chính proxy của đường đó, chỉ tính probe đã đến hạn trả lời
   (loại gói còn đang bay khỏi mẫu số mất gói); latency probe là độ trễ
@@ -74,7 +74,7 @@ không flap.
 - Proxy userspace loopback không có nhiễu thật của đường Internet,
   không có NAT, MTU, bufferbloat của thiết bị thật hay tranh chấp
   Wi-Fi/LTE; số tuyệt đối sẽ khác trên mạng thật.
-- Hàng đợi ưu tiên trong lab là mô hình phân lớp của sdwanlite, chưa
+- Hàng đợi ưu tiên trong lab là mô hình phân lớp của SDWANLITE, chưa
   phải QoS áp trên interface thật của edge.
 - Thoại giả lập là gói UDP đều 50pps, chưa phải codec thật, jitter
   buffer thật hay đánh giá nghe của người dùng; MOS là ước lượng.

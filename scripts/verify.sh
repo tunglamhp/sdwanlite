@@ -43,7 +43,7 @@ if grep -E '^- \[x\]' docs/ROADMAP.md | grep -vqE 'test|lab|simulate|probe|enrol
 fi
 echo "ok: lộ trình nhất quán"
 
-echo "== 7/9 quét nội dung công khai: chỉ giới thiệu sdwanlite"
+echo "== 7/9 quét nội dung công khai: chỉ giới thiệu SDWANLITE"
 # Tài liệu/mã công khai không nhắc hãng, sản phẩm hay nguồn tham khảo bên
 # ngoài để tránh vấn đề bản quyền/thương hiệu.
 if grep -RInEi --exclude-dir=target \
@@ -53,7 +53,17 @@ if grep -RInEi --exclude-dir=target \
   echo "FAIL: nội dung công khai nhắc nguồn/hãng bên ngoài" >&2
   exit 1
 fi
-echo "ok: nội dung công khai chỉ về sdwanlite"
+echo "ok: nội dung công khai chỉ về SDWANLITE"
+# Quy ước tên: hiển thị sản phẩm viết hoa SDWANLITE; dạng thường sdwanlite
+# chỉ dành cho tên kỹ thuật (repo/crate/binary/lệnh/đường dẫn/chuỗi giao
+# thức). Tài liệu hiển thị và console UI không được còn dạng thường.
+if grep -RIn --exclude-dir=target --exclude-dir=screenshots \
+  -e 'sdwanlite' README.md CHANGELOG.md assets docs \
+  crates/controller/src/console.html; then
+  echo "FAIL: tên hiển thị phải viết hoa SDWANLITE (dạng thường chỉ cho tên kỹ thuật)" >&2
+  exit 1
+fi
+echo "ok: tên hiển thị SDWANLITE viết hoa, dạng thường chỉ còn ở tên kỹ thuật"
 
 echo "== 8/9 nhất quán phiên bản Cargo / CHANGELOG / README"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
