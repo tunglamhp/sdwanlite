@@ -54,22 +54,22 @@ if grep -RInEi --exclude-dir=target \
   exit 1
 fi
 echo "ok: nội dung công khai chỉ về SDWANLITE"
-# Nội dung thuộc phạm vi riêng tư thuộc phạm vi riêng tư, không nằm trong cây công khai:
-# nhắc gói/giá/tính năng thuộc phạm vi riêng tư ở bất kỳ file công khai nào là FAIL.
-PRIVATE_PATTERN='commercia[l]|thuộc phạm vi riêng tư|trả ph[í]|product-tier[s]|multi-tenan[t]|gói [f]ree|bản [f]ree|bảng gi[á]|giá b[á]n'
+# Nội dung thuộc phạm vi riêng tư không nằm trong cây công khai:
+# nhắc gói/giá/tính năng thuộc phạm vi đó ở file công khai nào là FAIL.
+PRIVATE_PATTERN='commercia[l]|thương mạ[i]|trả ph[í]|product-tier[s]|multi-tenan[t]|gói fre[e]|bản fre[e]|bảng gi[á]|giá bá[n]'
 if grep -RInEi --exclude-dir=target --exclude-dir=screenshots \
   -e "$PRIVATE_PATTERN" \
   crates docs assets README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
-  echo "FAIL: cây công khai chứa nội dung thuộc phạm vi riêng tư thuộc phạm vi riêng tư" >&2
+  echo "FAIL: cây công khai chứa nội dung thuộc phạm vi riêng tư" >&2
   exit 1
 fi
 # Kiểm âm: chèn thử một dòng vi phạm vào file tạm, quét phải bắt đúng;
 # file tạm bị xoá ngay, cây công khai không đổi.
 NEG_TMP="$(mktemp)"
-printf 'noi dung thu nghiem: %s\n' 'commer''cial' >"$NEG_TMP"
+printf 'noi dung thu nghiem: com%s\n' 'mercial' >"$NEG_TMP"
 if ! grep -qiE -e "$PRIVATE_PATTERN" "$NEG_TMP"; then
   rm -f "$NEG_TMP"
-  echo "FAIL: kiểm âm quét nội dung thuộc phạm vi riêng tư không bắt được dòng chèn thử" >&2
+  echo "FAIL: kiểm âm quét nội dung riêng tư không bắt được dòng chèn thử" >&2
   exit 1
 fi
 rm -f "$NEG_TMP"
@@ -85,7 +85,7 @@ if grep -RIn --exclude-dir=target --exclude-dir=screenshots \
 fi
 echo "ok: tên hiển thị SDWANLITE viết hoa, dạng thường chỉ còn ở tên kỹ thuật"
 
-echo "== 8/9 nhất quán phiên bản Cargo / CHANGELOG / README"
+echo "== 8/9 nhất quán phiên bản + ngân sách dung lượng"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 if [ -z "$VERSION" ]; then
   echo "FAIL: không đọc được version trong [workspace.package] của Cargo.toml" >&2
@@ -113,6 +113,18 @@ if grep -nE '[0-9]+\.[0-9]+\.[0-9]+' crates/controller/src/console.html; then
   exit 1
 fi
 echo "ok: phiên bản $VERSION khớp Cargo.toml, CHANGELOG.md, badge README.md; console.html không ghi cứng"
+# Ngân sách dung lượng binary release+strip: vượt là FAIL. Kiểm âm bằng
+# file tạm lớn hơn ngân sách, checker phải bắt đúng rồi xoá file tạm.
+bash scripts/size-budget.sh
+NEG_TMP="$(mktemp)"
+head -c 3000000 /dev/zero >"$NEG_TMP"
+if bash scripts/size-budget.sh check "$NEG_TMP" 1560000 >/dev/null 2>&1; then
+  rm -f "$NEG_TMP"
+  echo "FAIL: kiểm âm ngân sách dung lượng không bắt được file vượt ngân sách" >&2
+  exit 1
+fi
+rm -f "$NEG_TMP"
+echo "ok: ngân sách dung lượng (kiểm âm bắt đúng file vượt ngân sách)"
 
 echo "== 9/9 lab đầu-cuối"
 bash scripts/lab-test.sh

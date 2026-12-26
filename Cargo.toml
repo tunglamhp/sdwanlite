@@ -6,3 +6,15 @@ members = ["crates/core", "crates/edge", "crates/controller"]
 version = "0.2.0"
 edition = "2021"
 license = "LicenseRef-Proprietary"
+
+# Phase 1 thu nhỏ (đo trên máy vận hành 2026-12-26, docs/LAB-MEASUREMENTS.md):
+# opt-level "s" nhỏ hơn "z" ở cây này; LTO fat + codegen-units=1 cho phần
+# giảm lớn nhất; strip bỏ bảng ký hiệu. Không dùng panic="abort": controller
+# chạy mỗi kết nối một thread, panic trong handler phải chỉ đóng kết nối đó,
+# không được giết cả tiến trình.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+incremental = false

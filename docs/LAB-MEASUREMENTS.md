@@ -81,3 +81,67 @@ không flap.
 - Chưa đo: hai đường cùng suy thoái, mất controller giữa failover,
   tải nhiều cuộc gọi đồng thời, đường có băng thông thay đổi nhanh.
 - Pilot mạng thật vẫn cần phê duyệt riêng và số đo nền tại chi nhánh.
+
+## Baseline dung lượng/RAM/khởi động (Phase 0, 2026-12-26)
+
+Đo trên máy vận hành trong lab, binary 0.2.0. RAM là VmRSS lúc rỗi sau
+khởi động, trung vị 3 lần đo; khởi động là thời gian tới khi tiến trình in
+dòng sẵn sàng.
+
+| Hạng mục | Controller (gồm console) | Edge |
+|---|---|---|
+| Binary debug | 30.720.544 B | 27.567.512 B |
+| Binary release | 2.795.360 B | 2.672.840 B |
+| Binary release + strip | 2.236.240 B | 2.135.072 B |
+| Ngân sách release + strip | tối đa 2.750.000 B | tối đa 2.500.000 B |
+| RAM rỗi (VmRSS) | controller 3.808 KiB, console 3.052 KiB | echo 2.708 KiB |
+| Khởi động | controller khoảng 2 ms, console khoảng 54 ms | simulate chạy xong khoảng 1 ms |
+
+Giới hạn: số đo một máy lab, chưa phải số trên thiết bị chi nhánh thật;
+lúc kiểm tra mật khẩu Argon2id dùng thêm khoảng 19 MiB tạm thời mỗi lần
+kiểm tra. Ngân sách được kiểm xác định trong `scripts/verify.sh` qua
+`scripts/size-budget.sh` khi đã build release, kèm kiểm âm.
+
+## Thu nhỏ Phase 1 (2026-12-26)
+
+Đo lại baseline trên cùng máy vận hành trước khi sửa: release + strip
+edge 2.135.072 B, controller 2.236.240 B — khớp số Phase 0 ở trên.
+RAM rỗi đo lại (VmRSS, trung vị 3 lần, binary đã strip, sau 0,5 giây):
+controller 3.748 KiB, console 2.948 KiB, edge echo 2.708 KiB; khởi động
+tới dòng sẵn sàng: controller khoảng 1–3 ms, console khoảng 29 ms,
+edge simulate chạy xong khoảng 1–3 ms (nhiễu thang mili-giây giữa các
+lần đo).
+
+Biện pháp đã áp, đo đóng góp từng bước (release + strip):
+
+| Biện pháp | Edge | Controller |
+|---|---|---|
+| Baseline Phase 0 | 2.135.072 B | 2.236.240 B |
+| `opt-level = "s"` | 1.847.896 B | 1.945.384 B |
+| Thêm `lto = "fat"` | 1.492.432 B | 1.584.632 B |
+| Thêm `codegen-units = 1` | 1.464.024 B | 1.558.296 B |
+| Cắt feature thừa (rcgen bỏ PEM, argon2 bỏ rand, sha2/ed25519-dalek bỏ std) | 1.458.528 B | 1.553.768 B |
+
+`opt-level = "z"` đo được lớn hơn `"s"` ở cây này (kèm LTO: edge
+1.474.272 B, controller 1.563.216 B) nên không chọn. LTO thin cũng lớn
+hơn fat. Cắt feature bỏ `pem` + `base64` khỏi cây dependency; phần size
+giảm ít vì LTO đã loại mã chết, nhưng bề mặt dependency nhỏ hơn.
+`panic = "abort"` đo thử giảm thêm khoảng 86–89 KB nhưng bị loại:
+controller chạy mỗi kết nối một thread, panic trong handler phải chỉ
+đóng kết nối đó chứ không giết cả tiến trình. TLS, Argon2id, Ed25519
+giữ nguyên; không bỏ tính năng.
+
+Kết quả cuối và ngân sách mới (chừa khoảng 7% trên số đo, vượt là FAIL
+trong verify kèm kiểm âm):
+
+| Hạng mục | Controller (gồm console) | Edge |
+|---|---|---|
+| Release + strip trước → sau | 2.236.240 → 1.553.768 B (−30,5%) | 2.135.072 → 1.458.528 B (−31,7%) |
+| Ngân sách release + strip mới | tối đa 1.665.000 B | tối đa 1.560.000 B |
+| RAM rỗi trước → sau | controller 3.748 → 3.312 KiB, console 2.948 → 2.904 KiB | echo 2.708 → 2.416 KiB |
+| Khởi động trước → sau | controller khoảng 1–3 ms cả hai; console khoảng 29 → 37 ms | simulate khoảng 1–3 ms cả hai |
+
+Giới hạn: số đo một máy lab; khởi động ở thang mili-giây có nhiễu lớn
+giữa các lần đo nên chỉ kết luận không thay đổi đáng kể, trừ console
+chậm hơn khoảng 8 ms. Chưa đo trên thiết bị chi nhánh thật hay kiến
+trúc khác.

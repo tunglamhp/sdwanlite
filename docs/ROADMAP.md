@@ -37,3 +37,47 @@
   overlay/QoS lên interface thật được chứng minh và pentest theo Rules of
   Engagement đạt (không còn Critical/High chưa vá).
 - Tiêu chí đạt đo được: thoại hai chiều, ERP, failover, QoS giờ cao điểm.
+
+## Lộ trình phase tiếp theo — nhỏ, an toàn, dễ dùng (2026-12-26)
+
+Nguyên tắc xuyên suốt: dung lượng nhỏ nhất có thể mà vẫn an toàn bảo mật
+và dễ dùng; không hy sinh bảo mật hay dễ dùng để nhỏ. Mỗi phase qua cổng
+bằng chứng đo được mới sang phase sau.
+
+- Phase 0 — Baseline đo được (2026-12-26, máy vận hành, lab): binary debug
+  controller 30.720.544 B, edge 27.567.512 B; release controller 2.795.360 B,
+  edge 2.672.840 B; release + strip controller 2.236.240 B, edge 2.135.072 B.
+  RAM lúc rỗi (trung vị 3 lần): controller 3.808 KiB, console 3.052 KiB,
+  edge echo 2.708 KiB; khởi động controller khoảng 2 ms, console khoảng
+  54 ms. Ngân sách lúc đó, vượt là FAIL trong verify
+  (`scripts/size-budget.sh`, kèm kiểm âm): edge release+strip tối đa
+  2.500.000 B, controller tối đa 2.750.000 B (đã siết ở Phase 1 dưới
+  đây); RAM rỗi mục tiêu edge và
+  controller/console mỗi tiến trình tối đa 8 MiB (lúc kiểm tra mật khẩu
+  Argon2id dùng thêm khoảng 19 MiB tạm thời cho mỗi lần kiểm tra, đã ghi
+  trong docs/SECURITY.md). Chi tiết số đo: docs/LAB-MEASUREMENTS.md.
+- [x] Phase 1 — Thu nhỏ trong ngân sách (lab, test + verify 9/9): release
+  profile `opt-level="s"`, `lto="fat"`, `codegen-units=1`, `strip=true`
+  (đo từng biện pháp; `"z"` và LTO thin lớn hơn nên loại; `panic="abort"`
+  loại vì controller mỗi kết nối một thread), cắt feature thừa
+  rcgen/argon2/sha2/ed25519-dalek (bỏ `pem`+`base64` khỏi cây
+  dependency). Release+strip: edge 2.135.072 → 1.458.528 B (−31,7%),
+  controller 2.236.240 → 1.553.768 B (−30,5%); RAM rỗi giảm, khởi động
+  không đổi đáng kể. Ngân sách mới, vượt là FAIL kèm kiểm âm: edge tối
+  đa 1.560.000 B, controller tối đa 1.665.000 B. Bằng chứng:
+  docs/LAB-MEASUREMENTS.md (bảng trước/sau), `scripts/verify.sh` +
+  `scripts/lab-test.sh` xanh, TLS/Argon2id/Ed25519 giữ nguyên.
+- Phase 2 — An toàn: console đăng nhập/phân quyền (đã có trong lab), cấu
+  hình ký số + rollback (đã có trong lab), TLS tích hợp cho console hoặc
+  hướng dẫn reverse proxy TLS chuẩn, pentest theo Rules of Engagement,
+  rà soát phụ thuộc/CVE định kỳ; nội dung ngoài phạm vi công khai không
+  nằm trong cây công khai, verify quét xác định kèm kiểm âm.
+- Phase 3 — Dễ dùng: console tiếng đời thường, trạng thái chi nhánh rõ
+  ràng, cảnh báo chủ động, kiểm tra với người dùng thật và trình đọc màn
+  hình; mọi màn hình qua sổ lệch UI và ảnh chụp thật.
+- Phase 4 — Mở rộng tính năng trong ngân sách: QoS/đa WAN sâu hơn, chính
+  sách theo ứng dụng, đo đường và chuyển đường tốt hơn; mỗi tính năng kèm
+  số đo lab và kiểm tra dung lượng/RAM không vượt ngân sách.
+- Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
+  overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
+  duyệt riêng; tiêu chí đo được ở Giai đoạn 3.
