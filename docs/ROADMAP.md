@@ -99,9 +99,31 @@ bằng chứng đo được mới sang phase sau.
   18-24, docs/screenshots/ 8 ảnh chụp lại, test trợ năng xác định trong
   crates/controller. Chưa: cảnh báo chủ động, kiểm với người dùng
   thật, trình đọc màn hình thật, điện thoại thật.
-- Phase 4 — Mở rộng tính năng trong ngân sách: QoS/đa WAN sâu hơn, chính
-  sách theo ứng dụng, đo đường và chuyển đường tốt hơn; mỗi tính năng kèm
-  số đo lab và kiểm tra dung lượng/RAM không vượt ngân sách.
+- [x] Phase 4 — Mở rộng trong lab cách ly (test + verify 9/9 + lab
+  network namespace trên máy vận hành, không chạm mạng thật): cấu hình
+  WireGuard site-to-site đầy đủ LAN AllowedIPs/route/NAT/MTU 1420/DNS
+  ở `sdwan-core` kèm test (validate CIDR, chồng LAN/overlay và dải đặc
+  biệt bị từ chối) — chưa tích hợp controller/edge, topology lab dựng
+  tay bằng netlink theo cùng thông số; chính sách ứng dụng 3 lớp
+  realtime/business/bulk theo cổng + fwmark; QoS trong lab là nguyên
+  văn `sdwan-edge qos-script wg0 10` của binary release + fwmark gán
+  bằng nft trong namespace branch (UDP 16384→10, TCP 443→20, còn
+  lại→30) trên interface wg0 (thoại RTT trung bình 400,13 ms không
+  QoS → 1,19 ms có QoS dưới bulk bão hoà, mất 0% cả hai ca), đa WAN
+  giả lập hai veth failover hội tụ 165 ms ở lần chạy vòng sửa QC
+  (lần đội 62 ms), handshake mới qua WAN dự phòng 175 ms, DNS qua
+  tunnel, health-check gọi thật `sdwan-edge health` trên số
+  handshake/counter đọc qua netlink (verdict healthy, exit 0 hai phía).
+  Bằng chứng: `scripts/lab-netns.sh` tổng 6 lần chạy thật (đội 3 + QC
+  độc lập 1 ở bộ kiểm cũ PASS 22/22 + vòng sửa QC 1 PASS 24/24 + QC
+  vòng 2 độc lập 1 PASS 24/24),
+  docs/LAB-MEASUREMENTS.md mục Phase 4, test core/edge. Dung lượng
+  Phase 4 release+strip edge 1.508.768 B, controller 1.606.336 B;
+  ngân sách giữ nguyên edge tối đa 1.560.000 B, controller tối đa
+  1.665.000 B. Chưa: tích hợp bản dựng cấu hình site-to-site vào
+  controller/edge, interface/thiết bị chi nhánh thật, NAT traversal
+  Internet thật, pilot mạng thật vẫn BLOCK chờ phê duyệt riêng +
+  pentest độc lập.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

@@ -432,6 +432,911 @@ pub fn render_wireguard_config(
     out
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4: mạng site (LAN/MTU/DNS), chính sách ứng dụng 3 lớp + QoS tc,
+// và đánh giá sức khoẻ tunnel. Thuần logic/sinh chuỗi, không I/O, không
+// chạm mạng thật: script tc chỉ được in ra để quản trị viên xét duyệt.
+// ---------------------------------------------------------------------------
+
+use std::net::Ipv4Addr;
+
+/// Mạng overlay dùng chung của mọi edge; LAN site không được chồng lên nó.
+pub const OVERLAY_NETWORK: Cidr = Cidr {
+    network: Ipv4Addr::new(10, 77, 0, 0),
+    prefix_len: 16,
+};
+
+/// Dải IPv4 dạng CIDR với địa chỉ mạng đã chuẩn hoá (bit host bằng 0).
+/// Parse nghiêm ngặt: dạng thập phân chuẩn không số 0 dẫn đầu, prefix
+/// thập phân chuẩn 0..=32, không khoảng trắng, không bit host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cidr {
+    network: Ipv4Addr,
+    prefix_len: u8,
+}
+
+impl Cidr {
+    /// Tạo từ địa chỉ + prefix; từ chối prefix > 32 hoặc địa chỉ chưa
+    /// chuẩn hoá (còn bit host) thay vì lặng lẽ cắt bit.
+    pub fn new(network: Ipv4Addr, prefix_len: u8) -> Option<Cidr> {
+        if prefix_len > 32 {
+            return None;
+        }
+        let cidr = Cidr {
+            network,
+            prefix_len,
+        };
+        (u32::from(network) & cidr.mask() == u32::from(network)).then_some(cidr)
+    }
+
+    pub fn parse(text: &str) -> Option<Cidr> {
+        let (addr, prefix) = text.split_once('/')?;
+        if prefix.is_empty()
+            || prefix.len() > 2
+            || !prefix.bytes().all(|b| b.is_ascii_digit())
+            || (prefix.len() > 1 && prefix.starts_with('0'))
+        {
+            return None;
+        }
+        let ip: Ipv4Addr = addr.parse().ok()?;
+        // Dạng chuẩn hoá duy nhất: chặn "010.0.0.0/8", khoảng trắng thừa.
+        if ip.to_string() != addr {
+            return None;
+        }
+        Cidr::new(ip, prefix.parse().ok()?)
+    }
+
+    pub fn network(&self) -> Ipv4Addr {
+        self.network
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    fn mask(&self) -> u32 {
+        if self.prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix_len)
+        }
+    }
+
+    /// Địa chỉ cuối của dải (broadcast với prefix < 31).
+    pub fn last_address(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.network) | !self.mask())
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & self.mask() == u32::from(self.network)
+    }
+
+    /// Hai dải có giao nhau không (kề nhau thì không chồng).
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        u32::from(self.network) <= u32::from(other.last_address())
+            && u32::from(other.network) <= u32::from(self.last_address())
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix_len)
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = &'static str;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Cidr::parse(text).ok_or("CIDR không hợp lệ")
+    }
+}
+
+/// Thông số mạng LAN của một site đi kèm edge của site đó.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteNetwork {
+    pub lan: Cidr,
+    /// MTU giao diện WireGuard, 576..=9000.
+    pub mtu: u16,
+    /// Máy chủ DNS cho site (tối đa 8, không trùng, không địa chỉ đặc biệt).
+    pub dns: Vec<Ipv4Addr>,
+}
+
+impl SiteNetwork {
+    pub const MIN_MTU: u16 = 576;
+    pub const MAX_MTU: u16 = 9000;
+    pub const MAX_DNS: usize = 8;
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(Self::MIN_MTU..=Self::MAX_MTU).contains(&self.mtu) {
+            return Err("MTU ngoài khoảng 576..=9000");
+        }
+        if self.lan.overlaps(&OVERLAY_NETWORK) {
+            return Err("LAN chồng mạng overlay 10.77.0.0/16");
+        }
+        // LAN phải là dải dùng được cho máy trạm + gateway + broadcast:
+        // /31-/32 không còn địa chỉ cho cả ba vai, và các dải đặc biệt
+        // (0.0.0.0/0, "this host" 0.0.0.0/8, loopback, multicast,
+        // reserved 240.0.0.0/4 gồm broadcast) không bao giờ là LAN site.
+        // Kiểm chồng lấn để cả dải trùm một phần dải đặc biệt cũng bị chặn.
+        if self.lan.prefix_len() >= 31 {
+            return Err("LAN quá nhỏ: prefix /31-/32 không dùng làm LAN site");
+        }
+        if self.lan.prefix_len() == 0 {
+            return Err("LAN 0.0.0.0/0 không dùng làm LAN site");
+        }
+        for special in [
+            Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 8),
+            Cidr::new(Ipv4Addr::new(127, 0, 0, 0), 8),
+            Cidr::new(Ipv4Addr::new(224, 0, 0, 0), 4),
+            Cidr::new(Ipv4Addr::new(240, 0, 0, 0), 4),
+        ] {
+            if special.is_some_and(|range| self.lan.overlaps(&range)) {
+                return Err("LAN thuộc dải địa chỉ đặc biệt (loopback/multicast/reserved)");
+            }
+        }
+        if self.dns.len() > Self::MAX_DNS {
+            return Err("quá nhiều máy chủ DNS");
+        }
+        for (i, dns) in self.dns.iter().enumerate() {
+            if dns.is_unspecified() || dns.is_broadcast() || dns.is_multicast() {
+                return Err("địa chỉ DNS không hợp lệ");
+            }
+            if self.dns[..i].contains(dns) {
+                return Err("địa chỉ DNS bị trùng");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Một site trong bản dựng cấu hình: bản ghi edge + mạng LAN của site.
+#[derive(Debug, Clone, Copy)]
+pub struct SiteConfig<'a> {
+    pub edge: &'a EdgeRecord,
+    pub network: &'a SiteNetwork,
+}
+
+fn valid_edge_record(record: &EdgeRecord) -> bool {
+    valid_name(&record.site)
+        && valid_name(&record.edge)
+        && valid_wireguard_public_key(&record.public_key)
+        && canonical_overlay_ip(&record.overlay_ip)
+        && record
+            .endpoint
+            .as_deref()
+            .map(valid_endpoint)
+            .unwrap_or(true)
+}
+
+/// Dựng cấu hình WireGuard mức site: địa chỉ overlay /32, MTU/DNS của
+/// site mình, mỗi peer nhận AllowedIPs gồm overlay /32 của peer cộng
+/// LAN của site peer (định tuyến site-to-site). Từ chối (None) khi bất
+/// kỳ LAN nào chồng nhau hoặc chồng overlay, MTU/DNS sai, bản ghi edge
+/// không chuẩn, trùng overlay/khoá giữa các peer, hay cổng nghe bằng 0.
+/// Peer trùng chính mình (cùng site+edge) chỉ bị bỏ qua khi trùng khớp
+/// mọi dữ liệu (overlay/khoá/LAN/MTU/DNS/endpoint); cùng danh tính mà
+/// khác dữ liệu là xung đột sổ đăng ký nên bị từ chối, không lặng lẽ bỏ.
+pub fn render_site_wireguard_config(
+    me: &SiteConfig,
+    peers: &[SiteConfig],
+    private_key: &str,
+    listen_port: u16,
+) -> Option<String> {
+    if listen_port == 0
+        || !valid_wireguard_public_key(private_key)
+        || !valid_edge_record(me.edge)
+        || me.network.validate().is_err()
+    {
+        return None;
+    }
+    let mut accepted: Vec<&SiteConfig> = Vec::new();
+    for peer in peers {
+        if peer.edge.site == me.edge.site && peer.edge.edge == me.edge.edge {
+            let identical = peer.edge.overlay_ip == me.edge.overlay_ip
+                && peer.edge.public_key == me.edge.public_key
+                && peer.edge.endpoint == me.edge.endpoint
+                && peer.network == me.network;
+            if identical {
+                continue;
+            }
+            return None;
+        }
+        if !valid_edge_record(peer.edge) || peer.network.validate().is_err() {
+            return None;
+        }
+        // LAN peer không chồng LAN của mình hay của peer đã nhận; chồng
+        // overlay đã bị validate() của từng site chặn.
+        if peer.network.lan.overlaps(&me.network.lan)
+            || accepted
+                .iter()
+                .any(|p| p.network.lan.overlaps(&peer.network.lan))
+        {
+            return None;
+        }
+        if peer.edge.overlay_ip == me.edge.overlay_ip
+            || peer.edge.public_key == me.edge.public_key
+            || accepted.iter().any(|p| {
+                p.edge.overlay_ip == peer.edge.overlay_ip
+                    || p.edge.public_key == peer.edge.public_key
+                    || (p.edge.site == peer.edge.site && p.edge.edge == peer.edge.edge)
+            })
+        {
+            return None;
+        }
+        accepted.push(peer);
+    }
+
+    let mut out = String::new();
+    out.push_str("# Sinh tu dong boi sdwan-controller — khong sua tay\n");
+    out.push_str("[Interface]\n");
+    out.push_str(&format!("PrivateKey = {private_key}\n"));
+    out.push_str(&format!("Address = {}/32\n", me.edge.overlay_ip));
+    out.push_str(&format!("ListenPort = {listen_port}\n"));
+    out.push_str(&format!("MTU = {}\n", me.network.mtu));
+    if !me.network.dns.is_empty() {
+        let dns: Vec<String> = me.network.dns.iter().map(ToString::to_string).collect();
+        out.push_str(&format!("DNS = {}\n", dns.join(", ")));
+    }
+    for peer in accepted {
+        out.push_str("\n[Peer]\n");
+        out.push_str(&format!("# {} / {}\n", peer.edge.site, peer.edge.edge));
+        out.push_str(&format!("PublicKey = {}\n", peer.edge.public_key));
+        out.push_str(&format!(
+            "AllowedIPs = {}/32, {}\n",
+            peer.edge.overlay_ip, peer.network.lan
+        ));
+        if let Some(endpoint) = &peer.edge.endpoint {
+            out.push_str(&format!("Endpoint = {endpoint}\n"));
+        }
+        out.push_str("PersistentKeepalive = 25\n");
+    }
+    Some(out)
+}
+
+/// Lớp lưu lượng của chính sách ứng dụng, khớp 3 SLA profile sẵn có.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficClass {
+    Realtime,
+    Business,
+    Bulk,
+}
+
+impl TrafficClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            TrafficClass::Realtime => "realtime",
+            TrafficClass::Business => "business",
+            TrafficClass::Bulk => "bulk",
+        }
+    }
+
+    /// Nhãn fwmark để tc phân lớp (xem render_qos_tc_script).
+    pub fn fwmark(&self) -> u32 {
+        match self {
+            TrafficClass::Realtime => 10,
+            TrafficClass::Business => 20,
+            TrafficClass::Bulk => 30,
+        }
+    }
+
+    pub fn sla(&self) -> SlaProfile {
+        match self {
+            TrafficClass::Realtime => SlaProfile::REALTIME,
+            TrafficClass::Business => SlaProfile::BUSINESS,
+            TrafficClass::Bulk => SlaProfile::BULK,
+        }
+    }
+}
+
+/// Giao thức lớp vận chuyển để phân loại ứng dụng.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppProtocol {
+    Tcp,
+    Udp,
+}
+
+impl AppProtocol {
+    pub fn parse(text: &str) -> Option<AppProtocol> {
+        match text {
+            "tcp" => Some(AppProtocol::Tcp),
+            "udp" => Some(AppProtocol::Udp),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            AppProtocol::Tcp => "tcp",
+            AppProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Kết quả phân loại: lớp, fwmark đi kèm và SLA của lớp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppClassification {
+    pub class: TrafficClass,
+    pub fwmark: u32,
+    pub sla: SlaProfile,
+}
+
+/// Phân loại ứng dụng theo giao thức + cổng đích:
+/// realtime = UDP 5060 (SIP) và UDP 16384..=32767 (RTP);
+/// business = TCP 443/8443 (HTTPS/ERP), 3389 (RDP), 445 (SMB);
+/// còn lại bulk. Cổng đúng nhưng sai giao thức không được nâng lớp.
+pub fn classify_app(proto: AppProtocol, dst_port: u16) -> AppClassification {
+    let class = match proto {
+        AppProtocol::Udp if dst_port == 5060 || (16384..=32767).contains(&dst_port) => {
+            TrafficClass::Realtime
+        }
+        AppProtocol::Tcp if matches!(dst_port, 443 | 8443 | 3389 | 445) => TrafficClass::Business,
+        _ => TrafficClass::Bulk,
+    };
+    AppClassification {
+        class,
+        fwmark: class.fwmark(),
+        sla: class.sla(),
+    }
+}
+
+/// Tên giao diện Linux hợp lệ cho script tc: tối đa 15 ký tự chữ/số và
+/// `.` `_` `-`, không bắt đầu bằng `-`/`.` — chặn chèn lệnh shell vì tên
+/// được in thẳng vào script.
+pub fn valid_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with(['-', '.'])
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Sinh script tc HTB 3 lớp theo fwmark của classify_app: realtime
+/// (prio 0) đảm bảo 20% băng thông, business (prio 1) 50%, bulk
+/// (prio 2, mặc định) phần còn lại; mọi lớp ceil bằng tổng, lá
+/// fq_codel. Chỉ sinh chuỗi để xét duyệt, không tự chạy. Từ chối tên
+/// giao diện sai hoặc tổng băng thông ngoài 1..=100_000 Mbit/s.
+pub fn render_qos_tc_script(iface: &str, total_mbit: u32) -> Option<String> {
+    if !valid_interface_name(iface) || !(1..=100_000).contains(&total_mbit) {
+        return None;
+    }
+    // Tính theo kbit để tổng nhỏ (1 Mbit/s) vẫn chia đúng tỉ lệ.
+    let total_kbit = u64::from(total_mbit) * 1000;
+    let realtime_kbit = total_kbit * 20 / 100;
+    let business_kbit = total_kbit * 50 / 100;
+    let bulk_kbit = total_kbit - realtime_kbit - business_kbit;
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    out.push_str("# Sinh tu dong boi sdwan-edge — xem xet truoc khi chay\n");
+    out.push_str("set -eu\n");
+    out.push_str(&format!(
+        "tc qdisc del dev {iface} root 2>/dev/null || true\n"
+    ));
+    out.push_str(&format!(
+        "tc qdisc add dev {iface} root handle 1: htb default 30\n"
+    ));
+    out.push_str(&format!(
+        "tc class add dev {iface} parent 1: classid 1:1 htb rate {total_kbit}kbit ceil {total_kbit}kbit\n"
+    ));
+    for (class, rate_kbit, prio) in [
+        (TrafficClass::Realtime, realtime_kbit, 0),
+        (TrafficClass::Business, business_kbit, 1),
+        (TrafficClass::Bulk, bulk_kbit, 2),
+    ] {
+        let mark = class.fwmark();
+        out.push_str(&format!(
+            "tc class add dev {iface} parent 1:1 classid 1:{mark} htb rate {rate_kbit}kbit ceil {total_kbit}kbit prio {prio}\n"
+        ));
+        out.push_str(&format!(
+            "tc qdisc add dev {iface} parent 1:{mark} handle {mark}: fq_codel\n"
+        ));
+        out.push_str(&format!(
+            "tc filter add dev {iface} parent 1: protocol ip prio {} handle {mark} fw flowid 1:{mark}\n",
+            prio + 1
+        ));
+    }
+    Some(out)
+}
+
+/// Sức khoẻ một tunnel WireGuard từ tuổi handshake và lưu lượng gần nhất.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelHealth {
+    Healthy,
+    Degraded,
+    Down,
+}
+
+impl TunnelHealth {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunnelHealth::Healthy => "healthy",
+            TunnelHealth::Degraded => "degraded",
+            TunnelHealth::Down => "down",
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        *self == TunnelHealth::Healthy
+    }
+}
+
+/// Tuổi handshake tối đa còn coi tunnel sống (WireGuard loại khoá phiên
+/// sau 180 giây không handshake mới).
+pub const HANDSHAKE_MAX_AGE_S: u64 = 180;
+
+/// Đánh giá tunnel: chưa từng handshake hoặc handshake cũ hơn 180 giây
+/// là Down; handshake còn mới nhưng gửi đi mà không nhận về byte nào
+/// (rx_delta = 0, tx_delta > 0) là Degraded — dấu hiệu đường một chiều;
+/// còn lại Healthy, kể cả tunnel rảnh (rx = tx = 0).
+pub fn evaluate_tunnel_health(
+    handshake_age_s: Option<u64>,
+    rx_delta: u64,
+    tx_delta: u64,
+) -> TunnelHealth {
+    match handshake_age_s {
+        None => TunnelHealth::Down,
+        Some(age) if age > HANDSHAKE_MAX_AGE_S => TunnelHealth::Down,
+        Some(_) if rx_delta == 0 && tx_delta > 0 => TunnelHealth::Degraded,
+        Some(_) => TunnelHealth::Healthy,
+    }
+}
+
+#[cfg(test)]
+mod phase4_tests {
+    use super::*;
+
+    fn site(
+        name: &str,
+        overlay: &str,
+        key: &str,
+        lan: &str,
+        mtu: u16,
+        dns: &[&str],
+    ) -> (EdgeRecord, SiteNetwork) {
+        (
+            EdgeRecord {
+                site: name.into(),
+                edge: "edge-1".into(),
+                public_key: key.into(),
+                overlay_ip: overlay.into(),
+                endpoint: None,
+                cert_fingerprint: None,
+            },
+            SiteNetwork {
+                lan: Cidr::parse(lan).unwrap(),
+                mtu,
+                dns: dns.iter().map(|d| d.parse().unwrap()).collect(),
+            },
+        )
+    }
+
+    const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const KEY_B: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    const KEY_C: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    #[test]
+    fn cidr_parse_accepts_canonical_and_rejects_the_rest() {
+        assert_eq!(
+            Cidr::parse("192.168.1.0/24").unwrap().to_string(),
+            "192.168.1.0/24"
+        );
+        assert!(Cidr::parse("0.0.0.0/0").is_some());
+        assert!(Cidr::parse("192.168.1.7/32").is_some());
+        assert!(Cidr::parse("10.0.0.0/8").is_some());
+        for bad in [
+            "192.168.1.1/24",   // bit host chưa chuẩn hoá
+            "192.168.1.0/33",   // prefix quá lớn
+            "192.168.1.0/-1",   // prefix âm
+            "192.168.1.0/024",  // số 0 dẫn đầu ở prefix
+            "192.168.01.0/24",  // số 0 dẫn đầu ở địa chỉ
+            "192.168.1.0",      // thiếu prefix
+            "192.168.1.0/",     // prefix rỗng
+            "/24",              // thiếu địa chỉ
+            "192.168.1.0/24 ",  // khoảng trắng thừa
+            " 192.168.1.0/24",  // khoảng trắng đầu
+            "192.168.1.0/24/1", // thừa dấu gạch
+            "2001:db8::/32",    // IPv6 không thuộc kiểu này
+            "192.168.1.256/24", // octet quá lớn
+            "",
+        ] {
+            assert!(Cidr::parse(bad).is_none(), "{bad}");
+        }
+        assert!(Cidr::new(Ipv4Addr::new(192, 168, 1, 1), 24).is_none());
+        assert!(Cidr::new(Ipv4Addr::new(192, 168, 1, 0), 33).is_none());
+    }
+
+    #[test]
+    fn cidr_contains_and_overlaps_boundaries() {
+        let lan = Cidr::parse("192.168.1.0/24").unwrap();
+        assert!(lan.contains(Ipv4Addr::new(192, 168, 1, 0)));
+        assert!(lan.contains(Ipv4Addr::new(192, 168, 1, 255)));
+        assert!(!lan.contains(Ipv4Addr::new(192, 168, 2, 1)));
+        assert_eq!(lan.last_address(), Ipv4Addr::new(192, 168, 1, 255));
+        let all = Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(all.contains(Ipv4Addr::new(203, 0, 113, 9)));
+        assert!(all.overlaps(&lan));
+        let host = Cidr::parse("192.168.1.7/32").unwrap();
+        assert!(host.contains(Ipv4Addr::new(192, 168, 1, 7)));
+        assert!(!host.contains(Ipv4Addr::new(192, 168, 1, 8)));
+        assert!(lan.overlaps(&host), "dải con phải chồng dải cha");
+        let neighbour = Cidr::parse("192.168.2.0/24").unwrap();
+        assert!(!lan.overlaps(&neighbour), "kề nhau không chồng");
+        let half = Cidr::parse("192.168.1.128/25").unwrap();
+        assert!(lan.overlaps(&half) && half.overlaps(&lan));
+        assert!(!half.overlaps(&Cidr::parse("192.168.1.0/25").unwrap()));
+    }
+
+    #[test]
+    fn site_network_validate_mtu_dns_and_overlay() {
+        let ok = |mtu: u16, dns: &[&str], lan: &str| {
+            site("hub", "10.77.0.1", KEY_A, lan, mtu, dns)
+                .1
+                .validate()
+                .is_ok()
+        };
+        assert!(ok(576, &[], "192.168.1.0/24"), "MTU biên dưới");
+        assert!(
+            ok(9000, &["1.1.1.1", "8.8.8.8"], "192.168.1.0/24"),
+            "MTU biên trên"
+        );
+        assert!(!ok(575, &[], "192.168.1.0/24"), "MTU quá nhỏ");
+        assert!(!ok(9001, &[], "192.168.1.0/24"), "MTU quá lớn");
+        assert!(!ok(0, &[], "192.168.1.0/24"), "MTU 0");
+        assert!(!ok(1420, &["0.0.0.0"], "192.168.1.0/24"), "DNS unspecified");
+        assert!(
+            !ok(1420, &["255.255.255.255"], "192.168.1.0/24"),
+            "DNS broadcast"
+        );
+        assert!(!ok(1420, &["224.0.0.1"], "192.168.1.0/24"), "DNS multicast");
+        assert!(
+            !ok(1420, &["1.1.1.1", "1.1.1.1"], "192.168.1.0/24"),
+            "DNS trùng"
+        );
+        assert!(
+            !ok(
+                1420,
+                &[
+                    "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "9.9.9.10", "1.1.1.2",
+                    "1.1.1.3", "1.1.1.4"
+                ],
+                "192.168.1.0/24"
+            ),
+            "quá 8 DNS"
+        );
+        assert!(!ok(1420, &[], "10.77.5.0/24"), "LAN trong overlay");
+        assert!(!ok(1420, &[], "10.76.0.0/15"), "LAN trùm overlay");
+        assert!(ok(1420, &[], "10.78.0.0/16"), "LAN kề overlay thì được");
+        // Dải đặc biệt và prefix quá nhỏ không bao giờ là LAN site.
+        for (lan, why) in [
+            ("0.0.0.0/0", "LAN mặc định"),
+            ("0.0.0.0/8", "dải this-host"),
+            ("127.0.0.0/8", "loopback"),
+            ("127.5.0.0/16", "trong loopback"),
+            ("126.0.0.0/7", "trùm một phần loopback"),
+            ("224.0.0.0/4", "multicast"),
+            ("239.0.0.0/8", "trong multicast"),
+            ("240.0.0.0/4", "reserved"),
+            ("255.255.255.0/24", "chứa broadcast"),
+            ("192.168.1.0/31", "prefix /31"),
+            ("192.168.1.7/32", "prefix /32"),
+        ] {
+            assert!(!ok(1420, &[], lan), "{why}: {lan}");
+        }
+        assert!(
+            ok(1420, &[], "192.168.1.0/30"),
+            "LAN /30 nhỏ nhất còn dùng được"
+        );
+        assert!(ok(1420, &[], "223.0.0.0/8"), "kề multicast thì được");
+    }
+
+    #[test]
+    fn render_site_config_full_shape() {
+        let (me_edge, me_net) = site(
+            "hub",
+            "10.77.0.1",
+            KEY_A,
+            "192.168.1.0/24",
+            1420,
+            &["192.168.1.1", "1.1.1.1"],
+        );
+        let (mut peer_edge, peer_net) =
+            site("branch", "10.77.0.2", KEY_B, "192.168.2.0/24", 1400, &[]);
+        peer_edge.endpoint = Some("203.0.113.10:51820".into());
+        let me = SiteConfig {
+            edge: &me_edge,
+            network: &me_net,
+        };
+        let peer = SiteConfig {
+            edge: &peer_edge,
+            network: &peer_net,
+        };
+        // Peer list chứa chính mình: bị bỏ qua, không tự chồng LAN.
+        let cfg = render_site_wireguard_config(&me, &[me, peer], KEY_C, 51820).unwrap();
+        assert!(cfg.contains("Address = 10.77.0.1/32"), "{cfg}");
+        assert!(cfg.contains("ListenPort = 51820"));
+        assert!(cfg.contains("MTU = 1420"));
+        assert!(cfg.contains("DNS = 192.168.1.1, 1.1.1.1"));
+        assert!(cfg.contains("AllowedIPs = 10.77.0.2/32, 192.168.2.0/24"));
+        assert!(cfg.contains("Endpoint = 203.0.113.10:51820"));
+        assert!(cfg.contains("PersistentKeepalive = 25"));
+        assert_eq!(cfg.matches("[Peer]").count(), 1);
+        // Không DNS thì không có dòng DNS.
+        let (me_edge2, me_net2) = site("hub", "10.77.0.1", KEY_A, "192.168.1.0/24", 1420, &[]);
+        let me2 = SiteConfig {
+            edge: &me_edge2,
+            network: &me_net2,
+        };
+        let cfg2 = render_site_wireguard_config(&me2, &[peer], KEY_C, 51820).unwrap();
+        assert!(!cfg2.contains("DNS ="), "{cfg2}");
+    }
+
+    #[test]
+    fn render_site_config_rejects_overlaps_and_bad_inputs() {
+        let (me_edge, me_net) = site("hub", "10.77.0.1", KEY_A, "192.168.1.0/24", 1420, &[]);
+        let me = SiteConfig {
+            edge: &me_edge,
+            network: &me_net,
+        };
+        let render = |peer: &SiteConfig| render_site_wireguard_config(&me, &[*peer], KEY_C, 51820);
+        // LAN peer trùng LAN của mình.
+        let (e, n) = site("branch", "10.77.0.2", KEY_B, "192.168.1.128/25", 1420, &[]);
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "chồng LAN mình"
+        );
+        // LAN peer chồng overlay.
+        let (e, n) = site("branch", "10.77.0.2", KEY_B, "10.77.9.0/24", 1420, &[]);
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "chồng overlay"
+        );
+        // MTU peer sai / DNS peer sai.
+        let (e, n) = site("branch", "10.77.0.2", KEY_B, "192.168.2.0/24", 100, &[]);
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "MTU peer sai"
+        );
+        let (e, n) = site(
+            "branch",
+            "10.77.0.2",
+            KEY_B,
+            "192.168.2.0/24",
+            1420,
+            &["0.0.0.0"],
+        );
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "DNS peer sai"
+        );
+        // Trùng overlay với mình, khoá peer hỏng, endpoint hỏng.
+        let (e, n) = site("branch", "10.77.0.1", KEY_B, "192.168.2.0/24", 1420, &[]);
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "trùng overlay"
+        );
+        let (e, n) = site("branch", "10.77.0.2", "short=", "192.168.2.0/24", 1420, &[]);
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "khoá peer hỏng"
+        );
+        let (mut e, n) = site("branch", "10.77.0.2", KEY_B, "192.168.2.0/24", 1420, &[]);
+        e.endpoint = Some("host khong hop le:51820".into());
+        assert!(
+            render(&SiteConfig {
+                edge: &e,
+                network: &n
+            })
+            .is_none(),
+            "endpoint hỏng"
+        );
+        // Hai peer chồng LAN nhau.
+        let (e1, n1) = site("branch-a", "10.77.0.2", KEY_B, "192.168.2.0/24", 1420, &[]);
+        let (e2, n2) = site(
+            "branch-b",
+            "10.77.0.3",
+            KEY_C,
+            "192.168.2.128/25",
+            1420,
+            &[],
+        );
+        let p1 = SiteConfig {
+            edge: &e1,
+            network: &n1,
+        };
+        let p2 = SiteConfig {
+            edge: &e2,
+            network: &n2,
+        };
+        assert!(
+            render_site_wireguard_config(&me, &[p1, p2], KEY_C, 51820).is_none(),
+            "hai peer chồng LAN"
+        );
+        // Peer cùng site+edge với mình nhưng khác dữ liệu: xung đột,
+        // phải từ chối thay vì lặng lẽ bỏ qua (bản trùng khớp hệt mình
+        // vẫn bị bỏ qua, xem render_site_config_full_shape).
+        for (overlay, key, lan, why) in [
+            ("10.77.0.9", KEY_A, "192.168.1.0/24", "khác overlay"),
+            ("10.77.0.1", KEY_B, "192.168.1.0/24", "khác khoá"),
+            ("10.77.0.1", KEY_A, "192.168.9.0/24", "khác LAN"),
+        ] {
+            let (e, n) = site("hub", overlay, key, lan, 1420, &[]);
+            assert!(
+                render(&SiteConfig {
+                    edge: &e,
+                    network: &n
+                })
+                .is_none(),
+                "trùng danh tính mình nhưng {why}"
+            );
+        }
+        // Cổng nghe 0 và khoá riêng hỏng.
+        assert!(render_site_wireguard_config(&me, &[p1], KEY_C, 0).is_none());
+        assert!(render_site_wireguard_config(&me, &[p1], "hong", 51820).is_none());
+        // MTU của chính mình sai.
+        let (e, n) = site("hub", "10.77.0.1", KEY_A, "192.168.1.0/24", 9001, &[]);
+        let bad_me = SiteConfig {
+            edge: &e,
+            network: &n,
+        };
+        assert!(render_site_wireguard_config(&bad_me, &[p1], KEY_C, 51820).is_none());
+    }
+
+    #[test]
+    fn classify_app_rules_and_boundaries() {
+        let class = |p: AppProtocol, port: u16| classify_app(p, port).class;
+        // Realtime: SIP + dải RTP, đúng biên.
+        assert_eq!(class(AppProtocol::Udp, 5060), TrafficClass::Realtime);
+        assert_eq!(class(AppProtocol::Udp, 16384), TrafficClass::Realtime);
+        assert_eq!(class(AppProtocol::Udp, 32767), TrafficClass::Realtime);
+        assert_eq!(class(AppProtocol::Udp, 16383), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Udp, 32768), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Udp, 5061), TrafficClass::Bulk);
+        // Business: chỉ TCP.
+        for port in [443, 8443, 3389, 445] {
+            assert_eq!(
+                class(AppProtocol::Tcp, port),
+                TrafficClass::Business,
+                "{port}"
+            );
+            assert_eq!(
+                class(AppProtocol::Udp, port),
+                TrafficClass::Bulk,
+                "udp {port}"
+            );
+        }
+        // Sai giao thức không nâng lớp; còn lại bulk.
+        assert_eq!(class(AppProtocol::Tcp, 5060), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Tcp, 20000), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Tcp, 80), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Udp, 53), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Tcp, 0), TrafficClass::Bulk);
+        assert_eq!(class(AppProtocol::Udp, 65535), TrafficClass::Bulk);
+        // fwmark + SLA đi kèm đúng lớp.
+        let rt = classify_app(AppProtocol::Udp, 5060);
+        assert_eq!((rt.fwmark, rt.sla), (10, SlaProfile::REALTIME));
+        let biz = classify_app(AppProtocol::Tcp, 443);
+        assert_eq!((biz.fwmark, biz.sla), (20, SlaProfile::BUSINESS));
+        let bulk = classify_app(AppProtocol::Tcp, 80);
+        assert_eq!((bulk.fwmark, bulk.sla), (30, SlaProfile::BULK));
+        assert_eq!(AppProtocol::parse("udp"), Some(AppProtocol::Udp));
+        assert_eq!(AppProtocol::parse("tcp"), Some(AppProtocol::Tcp));
+        assert_eq!(AppProtocol::parse("UDP"), None);
+        assert_eq!(AppProtocol::parse("icmp"), None);
+    }
+
+    #[test]
+    fn qos_script_shape_rates_and_validation() {
+        let script = render_qos_tc_script("eth0", 100).unwrap();
+        assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+        assert!(script.contains("tc qdisc add dev eth0 root handle 1: htb default 30"));
+        // 100 Mbit: realtime 20, business 50, bulk 30 (kbit), ceil = tổng.
+        assert!(
+            script.contains("classid 1:10 htb rate 20000kbit ceil 100000kbit prio 0"),
+            "{script}"
+        );
+        assert!(script.contains("classid 1:20 htb rate 50000kbit ceil 100000kbit prio 1"));
+        assert!(script.contains("classid 1:30 htb rate 30000kbit ceil 100000kbit prio 2"));
+        assert_eq!(script.matches("fq_codel").count(), 3);
+        for mark in [10, 20, 30] {
+            assert!(
+                script.contains(&format!("handle {mark} fw flowid 1:{mark}")),
+                "filter fwmark {mark}"
+            );
+        }
+        // Tổng nhỏ vẫn chia đúng tỉ lệ theo kbit, không rate 0.
+        let small = render_qos_tc_script("wg0", 1).unwrap();
+        assert!(small.contains("classid 1:10 htb rate 200kbit ceil 1000kbit"));
+        assert!(small.contains("classid 1:30 htb rate 300kbit ceil 1000kbit"));
+        // Tên giao diện / băng thông sai bị từ chối, kể cả chèn lệnh.
+        for bad_iface in [
+            "",
+            "eth0;rm -rf /",
+            "eth 0",
+            "-eth0",
+            ".eth0",
+            "a..b",
+            "1234567890123456",
+            "eth0$(id)",
+        ] {
+            assert!(
+                render_qos_tc_script(bad_iface, 100).is_none(),
+                "{bad_iface}"
+            );
+        }
+        assert!(render_qos_tc_script("eth0", 0).is_none());
+        assert!(render_qos_tc_script("eth0", 100_001).is_none());
+        assert!(render_qos_tc_script("enp0s3.100", 1000).is_some());
+    }
+
+    #[test]
+    fn tunnel_health_rules_and_boundaries() {
+        assert_eq!(evaluate_tunnel_health(None, 0, 0), TunnelHealth::Down);
+        assert_eq!(evaluate_tunnel_health(None, 100, 100), TunnelHealth::Down);
+        assert_eq!(
+            evaluate_tunnel_health(Some(181), 100, 100),
+            TunnelHealth::Down
+        );
+        assert_eq!(
+            evaluate_tunnel_health(Some(10_000), 0, 5),
+            TunnelHealth::Down
+        );
+        // Biên 180 giây chưa Down.
+        assert_eq!(
+            evaluate_tunnel_health(Some(180), 100, 100),
+            TunnelHealth::Healthy
+        );
+        assert_eq!(evaluate_tunnel_health(Some(0), 1, 1), TunnelHealth::Healthy);
+        // Gửi mà không nhận: Degraded.
+        assert_eq!(
+            evaluate_tunnel_health(Some(10), 0, 1),
+            TunnelHealth::Degraded
+        );
+        assert_eq!(
+            evaluate_tunnel_health(Some(180), 0, 999),
+            TunnelHealth::Degraded
+        );
+        // Rảnh hoàn toàn với handshake mới: Healthy.
+        assert_eq!(
+            evaluate_tunnel_health(Some(10), 0, 0),
+            TunnelHealth::Healthy
+        );
+        // Chỉ nhận: Healthy.
+        assert_eq!(
+            evaluate_tunnel_health(Some(10), 500, 0),
+            TunnelHealth::Healthy
+        );
+        assert!(TunnelHealth::Healthy.is_healthy());
+        assert!(!TunnelHealth::Degraded.is_healthy());
+        assert!(!TunnelHealth::Down.is_healthy());
+        assert_eq!(TunnelHealth::Degraded.as_str(), "degraded");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "sdwan-controller"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "fs2",
@@ -324,14 +324,14 @@ dependencies = [
 
 [[package]]
 name = "sdwan-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
 ]
 
 [[package]]
 name = "sdwan-edge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "rcgen",

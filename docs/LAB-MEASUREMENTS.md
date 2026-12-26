@@ -172,3 +172,58 @@ tự động hoá đăng nhập 370→417 ms, cập nhật 66→74 ms, tạo tà
 194→210 ms — không đổi đáng kể trong nhiễu đo, không tuyên bố nhanh
 hơn. Chưa đo với người dùng thật, điện thoại thật hay trình đọc màn
 hình thật.
+
+## Phase 4 mở rộng lab cách ly (2026-12-26)
+
+Điều kiện đo: máy vận hành, `scripts/lab-netns.sh` chạy trong
+`unshare -rn` (user + network namespace, không quyền root, không chạm
+mạng thật/router). Topology 4 network namespace thật: hub, branch và
+hai máy LAN (192.168.50.10/24, 192.168.60.10/24); hai WAN veth giả lập
+172.16.10.0/30 và 172.16.20.0/30; wg0 overlay 10.77.0.1/32 ↔
+10.77.0.2/32, MTU 1420, AllowedIPs gồm LAN đối phương, chuyển tiếp IP
+bật ở hai phía. WireGuard kernel cấu hình qua generic netlink (máy lab
+không có công cụ wg), khoá sinh trong bộ nhớ, không ghi đĩa. Tổng cộng
+đã chạy thật 6 lần trên máy vận hành (đội 3 lần, QC độc lập 1 lần —
+bộ kiểm cũ PASS 22/22 — vòng sửa QC chạy lại 1 lần PASS 24/24 với
+2 kiểm mới về script sản phẩm/fwmark, và QC vòng 2 độc lập 1 lần
+PASS 24/24: failover 61 ms, thoại 400,35 ms → 0,52 ms). Số dưới là lần chạy vòng sửa QC
+(lần chạy thứ hai của đội ghi trong ngoặc khi khác đáng kể; máy bận hơn
+ở lần mới nên một số độ trễ nền cao hơn, ghi nguyên trạng).
+
+Phạm vi tích hợp sản phẩm, ghi tách bạch: QoS trong lab là nguyên văn
+output `sdwan-edge qos-script wg0 10` của binary release (filter fw
+theo fwmark), fwmark gán bằng nft trong namespace branch trước egress
+wg0 (UDP cổng đích 16384 → mark 10, TCP cổng đích 443 → mark 20, còn
+lại → mark 30); health trong lab gọi thật
+`sdwan-edge health <tuổi handshake> <rx_delta> <tx_delta>` và lấy
+verdict/exit code của sản phẩm. Ngược lại, `render_site_wireguard_config`
+(bản dựng cấu hình site-to-site) mới có ở `sdwan-core` kèm test, chưa
+tích hợp vào controller/edge; topology lab dựng bằng netlink viết tay
+theo cùng thông số (LAN/MTU 1420/AllowedIPs), không phải do bản dựng
+cấu hình của sản phẩm sinh ra.
+
+| Hạng mục | Số đo lab |
+|---|---|
+| Overlay ping | mất 0%, trung bình 0,27 ms (lần đội: 0,77 ms) |
+| LAN ↔ LAN qua tunnel (route, trước NAT) | ping hai chiều mất 0% (branch→hub trung bình 0,76 ms, hub→branch 2,52 ms), phía hub thấy địa chỉ nguồn LAN thật |
+| NAT masquerade (nft trong namespace) | phía hub thấy nguồn 10.77.0.2, counter 3 gói/108 B sau traffic kiểm chứng, ping từ branch qua NAT mất 0% |
+| Failover đa WAN (hạ WAN chính, chuyển endpoint sang WAN dự phòng) | ping overlay phục hồi sau 165 ms (lần đội: 62 ms, lần đầu 56 ms), ping LAN mất 0%; phiên sống roam nên handshake không đổi |
+| Handshake mới qua WAN dự phòng (xoá + thêm lại peer) | hoàn tất 175 ms, tuổi handshake 0,11 s (lần đội: 136 ms) |
+| QoS thoại không ưu tiên (FIFO 10 Mbit/s, bulk bão hoà) | RTT trung bình 400,13 ms, p95 402,97 ms, mất 0% (250 gói, 50 pps) |
+| QoS thoại có script sản phẩm `qos-script wg0 10` + fwmark nft | RTT trung bình 1,19 ms, p95 3,56 ms, lớn nhất 8,06 ms, mất 0%; counter tc lớp thoại 45.000 B/250 gói, nghiệp vụ 282 B/5 gói, bulk 11.230.060 B/9.145 gói; counter nft mark 10/20/30 = 250/5/38.010 gói |
+| DNS qua tunnel (stub phía LAN hub) | trả lời đúng địa chỉ LAN hub, RTT 14,9 ms (lần đội: 0,24 ms; chênh lệch do tải máy lúc đo) |
+| Health: netlink GET_DEVICE + `sdwan-edge health` thật | verdict `healthy`, exit 0 cả hub lẫn branch; tuổi handshake 19 s, delta hub rx +23.301.748 B/tx +121.612 B, branch rx +117.936 B/tx +23.298.048 B |
+
+Dung lượng Phase 4 (release + strip, máy vận hành, đo lại ở vòng sửa
+QC bằng bước ngân sách của `scripts/verify.sh`): edge 1.508.768 B,
+controller 1.606.336 B (ngân sách 1.560.000/1.665.000 B).
+
+Giới hạn trung thực: QoS đặt trên egress wg0 (trước mã hoá) vì cổng
+nội bộ bị ẩn sau mã hoá ở phía WAN; mất gói thoại 0% cả hai ca nên
+khác biệt chứng minh được là độ trễ, không phải mất gói; sau NAT,
+traffic khởi tạo từ phía hub tới LAN branch không còn đường về đúng
+nguồn (hành vi NAT thật) nên ping LAN hai chiều chỉ kiểm chứng trước
+NAT. Chưa chứng minh: thiết bị/interface chi nhánh thật, NAT traversal
+qua Internet thật, MTU/path thật, tải giờ cao điểm thật, và cấp phát
+cấu hình site-to-site từ controller/edge (bản dựng mới ở core + test).
+Pilot mạng thật vẫn BLOCK chờ phê duyệt riêng và pentest độc lập.
