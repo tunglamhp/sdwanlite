@@ -79,3 +79,41 @@ nơi kiểm chứng lab đầu-cuối; CI không thay số đo lab.
   tuyên bố zero-error/production-ready không cổng; giấu lỗi hoặc làm
   mượt mức độ; tự merge/publish; chạm router thật ngoài gói của Bé Sóng;
   lưu/hiển thị secret; tự chế mã hoá; sao chép branding/UI/code của hãng.
+
+## Hiến chương v5.9 — x10 đo được, lỗi chạm khách mục tiêu 0
+
+Chỉ đạo của anh Lâm 2026-12-26: điều hành thật hiệu quả, hiệu suất x10,
+không được phép sai vì sai ảnh hưởng hoạt động thực tế và claim khách hàng.
+Cách đội SD-WAN thực thi trung thực:
+
+- **x10 đo so baseline thật**, không tuyên bố suông: thông lượng qua cổng,
+  thời gian chu trình chỉ đạo→bằng chứng, vòng sửa lại, việc kẹt, số lần
+  anh Lâm phải can thiệp. Baseline ở bảng dưới; mỗi đợt báo đối chiếu.
+- **Lỗi chạm khách/hoạt động thật mục tiêu 0**: lỗi phải chết ở cổng
+  verify/QC/lab trước khi chạm mạng thật hay khách hàng. Không hứa tuyệt
+  đối không bao giờ có lỗi trong lab; hứa không để lỗi lọt qua cổng.
+- **Phân loại rủi ro:** R0 tài liệu nội bộ; R1 code lab; R2 code chuẩn bị
+  pilot; **R3** merge/publish, controller/overlay chạm mạng thật,
+  khoá/chứng chỉ đăng ký, cam kết tính năng/giá với khách. R3 bắt buộc:
+  hợp đồng việc, QA trước, QC độc lập sau, cổng Giám đốc, Security-Legal/
+  Pentest khi liên quan, canary/lab trước, rollback đã diễn tập, anh Lâm
+  duyệt điểm không đảo ngược, không cam kết với khách vượt bằng chứng.
+- **Repo public:** không đẩy phần thương mại/bí mật lên `sdwanlite` public;
+  tách private trước khi có nội dung thương mại thật.
+- **Stop-the-line:** bất kỳ ai thấy bất thường được dừng việc và báo
+  Giám đốc ngay, không bị trách vì dừng.
+- **Near-miss/escape:** postmortem không đổ lỗi trong 24 giờ, kết thúc
+  bằng một kiểm tra xác định mới trong verify/lab-test.
+
+### Baseline SD-WAN 2026-12-26 (mốc đo x10)
+
+| Chỉ số | Baseline |
+|---|---|
+| Chu trình dựng nền→TLS+mã một lần | 07:52–08:44 cùng ngày, 4 đợt qua cổng lab |
+| Test tự động | 13 đạt / 0 lỗi |
+| Cổng verify | 6/6 bước đạt |
+| Lab đầu-cuối | LAB PASS (gồm giả mạo bị chặn, mã dùng lại bị từ chối) |
+| Lỗi cao QC bắt trước merge | 5, đã sửa 5/5 trong vòng, chờ QC vòng 2 xác nhận |
+| Lỗi chạm mạng thật/khách | 0 (chưa pilot, chưa merge) |
+| Việc đóng không đủ bằng chứng | 0 |
+| Điểm chưa thông | CI chưa đẩy được (quyền workflow), QC vòng 2 đang chạy |
