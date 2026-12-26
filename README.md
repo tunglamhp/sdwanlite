@@ -1,6 +1,6 @@
 # sdwanlite
 
-sdwanlite là sản phẩm SD-WAN cho doanh nghiệp nhiều chi nhánh: kết nối các
+SDWANLITE là sản phẩm SD-WAN cho doanh nghiệp nhiều chi nhánh: kết nối các
 site qua overlay mã hoá, đo chất lượng từng đường truyền liên tục và tự
 chọn đường tốt nhất cho từng lớp lưu lượng — thoại, ứng dụng nghiệp vụ và
 lưu lượng thường — để chi nhánh luôn thông suốt kể cả khi một đường gặp sự cố.
