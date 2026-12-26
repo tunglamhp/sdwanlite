@@ -14,6 +14,15 @@
 - Riêng tư: telemetry chỉ gồm số đo mạng cần thiết; nhận diện ứng dụng sâu
   phải khai báo rõ dữ liệu thu thập và cho phép tắt.
 
+- Console lab (bề mặt mới, chỉ đọc): HTTP tối giản tự viết bằng thư viện
+  chuẩn, chỉ nhận GET các đường cố định (`/`, `/api/status`, logo/favicon),
+  trần kích thước request 8 KiB, timeout 5 giây, giới hạn kết nối đồng
+  thời, header CSP/nosniff/no-store. `/api/status` chỉ xuất site/edge/địa
+  chỉ overlay và phiên bản cấu hình — không khoá công khai, vân tay chứng
+  chỉ, endpoint hay mã đăng ký (kể cả dạng băm), có test chống lộ. Chưa có
+  đăng nhập/phân quyền: mặc định nghe 127.0.0.1:51823, nghe ngoài localhost
+  thì in cảnh báo; chỉ dùng lab/localhost, không mở ra mạng thật. Đăng
+  nhập/phân quyền + audit là điều kiện trước pilot, BLOCK pilot giữ nguyên.
 - Cấu hình ký số (lab đã chứng minh): controller giữ khoá ký riêng quyền
   0600, edge ghim khoá công khai; gói cấu hình sai chữ ký/sai người nhận/
   hạ cấp phiên bản bị từ chối; áp nguyên tử, health-check thất bại tự

@@ -19,7 +19,10 @@
       mã đăng ký một lần gắn site/edge, hết hạn 24h, lưu dạng băm.
 - [x] Xác thực hai chiều bằng vân tay chứng chỉ edge (mTLS lab, giả mạo bị chặn).
 - [x] Cấu hình ký số + rollback (lab: ký Ed25519, chống hạ cấp, health-check tự rollback, verify test + lab-test).
-- [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
+- [x] Console tối thiểu lab chỉ đọc (trạng thái site/đường/ứng dụng, DEMO
+      gắn nhãn, chưa đăng nhập, chỉ lab/localhost): test controller +
+      lab-test console GET/POST + ảnh chụp docs/screenshots/, sổ lệch
+      docs/UI-LEDGER.md. Cảnh báo chủ động chưa có.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
 - Chỉ khi được phê duyệt riêng, có kế hoạch rollback.

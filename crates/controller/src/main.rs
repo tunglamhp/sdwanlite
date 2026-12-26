@@ -11,6 +11,9 @@
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
 //! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
+//! - `console <store> [addr]` -> console web lab chỉ đọc (HTTP tối giản tự
+//!   viết bằng std: chỉ GET, trần kích thước request, timeout). Chưa có đăng
+//!   nhập/phân quyền — mặc định nghe localhost, chỉ dùng lab.
 //! - `PING` -> `PONG`
 //!
 //! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
@@ -716,6 +719,221 @@ fn issue_code(store: &str, site: &str, edge: &str) {
     println!("{code}");
 }
 
+// ---- Console lab chỉ đọc -------------------------------------------------
+// HTTP tối giản bằng std, không thêm dependency. Chỉ GET các đường cố định;
+// request có trần kích thước và timeout; không ghi bất cứ thứ gì. Chưa có
+// đăng nhập/phân quyền nên chỉ dùng lab/localhost (xem docs/SECURITY.md).
+
+const CONSOLE_HTML: &str = include_str!("console.html");
+const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
+const LOGO_DARK_SVG: &str = include_str!("../../../assets/logo-dark.svg");
+const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// JSON trạng thái chỉ đọc từ nội dung sổ đăng ký. Chỉ xuất site/edge/địa chỉ
+/// overlay và phiên bản cấu hình — không khoá công khai, không vân tay chứng
+/// chỉ, không mã đăng ký (kể cả dạng băm). Sổ chưa có (None) = chưa site thật.
+fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
+    let mut edges = Vec::new();
+    let mut config_version: u64 = 0;
+    if let Some(text) = store_text {
+        let mut section = "edges";
+        for (idx, line) in text.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            match line {
+                "#codes" => section = "codes",
+                "#config-version" => section = "version",
+                _ => match section {
+                    "edges" => {
+                        let f: Vec<&str> = line.split('\t').collect();
+                        if f.len() != 5 && f.len() != 6 {
+                            return Err(format!("sổ đăng ký hỏng dòng {}", idx + 1));
+                        }
+                        edges.push(format!(
+                            "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\"}}",
+                            json_escape(f[0]),
+                            json_escape(f[1]),
+                            json_escape(f[3])
+                        ));
+                    }
+                    "version" => {
+                        config_version = line
+                            .parse::<u64>()
+                            .map_err(|_| format!("sổ đăng ký hỏng dòng {}", idx + 1))?;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    Ok(format!(
+        "{{\"version\":\"{}\",\"config_version\":{},\"edges\":[{}]}}",
+        env!("CARGO_PKG_VERSION"),
+        config_version,
+        edges.join(",")
+    ))
+}
+
+/// Định tuyến thuần của console: (mã HTTP, content-type, thân). Tách riêng để
+/// test không cần mở socket.
+fn console_route(
+    method: &str,
+    path: &str,
+    store_text: Option<&str>,
+) -> (u16, &'static str, Vec<u8>) {
+    if method != "GET" {
+        return (
+            405,
+            "text/plain; charset=utf-8",
+            b"chi doc: chi ho tro GET\n".to_vec(),
+        );
+    }
+    let path = path.split('?').next().unwrap_or("/");
+    match path {
+        "/" | "/index.html" => (
+            200,
+            "text/html; charset=utf-8",
+            CONSOLE_HTML.as_bytes().to_vec(),
+        ),
+        "/logo.svg" => (200, "image/svg+xml", LOGO_SVG.as_bytes().to_vec()),
+        "/logo-dark.svg" => (200, "image/svg+xml", LOGO_DARK_SVG.as_bytes().to_vec()),
+        "/favicon.svg" => (200, "image/svg+xml", FAVICON_SVG.as_bytes().to_vec()),
+        "/api/status" => match console_status_json(store_text) {
+            Ok(json) => (200, "application/json", json.into_bytes()),
+            Err(_) => (
+                500,
+                "application/json",
+                b"{\"error\":\"registry-unreadable\"}".to_vec(),
+            ),
+        },
+        _ => (
+            404,
+            "text/plain; charset=utf-8",
+            b"khong tim thay\n".to_vec(),
+        ),
+    }
+}
+
+fn handle_console(mut stream: TcpStream, store_path: &str) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    // Trần cứng: dòng request + header tổng cộng không quá 8 KiB.
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    });
+    let mut budget: usize = 8192;
+    let mut read_line = |reader: &mut BufReader<TcpStream>| -> Option<String> {
+        let line = read_bounded_line(reader, budget.min(2048)).ok()??;
+        budget = budget.saturating_sub(line.len());
+        Some(line)
+    };
+    let Some(request_line) = read_line(&mut reader) else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let (method, path) = (method.to_string(), path.to_string());
+    // Đọc bỏ header tới dòng trống, vẫn trong trần kích thước.
+    for _ in 0..32 {
+        match read_line(&mut reader) {
+            Some(line) if line == "\r\n" || line == "\n" => break,
+            Some(_) => continue,
+            None => return,
+        }
+    }
+    // Sổ đọc tươi mỗi request; chưa có file = chưa có site thật, lỗi khác
+    // thì trả 500 thay vì giả lập dữ liệu.
+    let store_text = match std::fs::read_to_string(store_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            let body = b"{\"error\":\"registry-unreadable\"}";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+            return;
+        }
+    };
+    let (status, content_type, body) = console_route(&method, &path, store_text.as_deref());
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(&body);
+}
+
+fn run_console(store: &str, addr: &str) {
+    let listener = TcpListener::bind(addr).expect("bind console");
+    let loopback = addr
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    println!(
+        "sdwanlite console {} (chi doc, lab) http://{addr}/",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !loopback {
+        eprintln!(
+            "CANH BAO: console chua co dang nhap/phan quyen, dang nghe ngoai localhost ({addr}) — chi dung lab"
+        );
+    }
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(tcp) => {
+                if active.load(std::sync::atomic::Ordering::SeqCst) >= 32 {
+                    drop(tcp);
+                    continue;
+                }
+                active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let active_done = Arc::clone(&active);
+                let store = store.to_string();
+                std::thread::spawn(move || {
+                    handle_console(tcp, &store);
+                    active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            Err(e) => eprintln!("console accept error: {e}"),
+        }
+    }
+}
+
 #[allow(deprecated)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -737,6 +955,16 @@ fn main() {
             "{}",
             signing_public_key_hex(&load_or_create_signing_seed(store))
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("console") {
+        // console <store> [addr] — console lab chỉ đọc, mặc định localhost.
+        let Some(store) = args.get(2) else {
+            eprintln!("dùng: console <store> [addr]");
+            std::process::exit(2);
+        };
+        let addr = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:51823");
+        run_console(store, addr);
         return;
     }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
@@ -822,6 +1050,50 @@ mod tests {
         )
         .unwrap();
         let _ = Registry::load(path.to_str().unwrap());
+    }
+
+    #[test]
+    fn console_status_empty_registry_is_honest() {
+        let json = console_status_json(None).unwrap();
+        assert!(json.contains("\"edges\":[]"), "{json}");
+        assert!(json.contains("\"config_version\":0"), "{json}");
+    }
+
+    #[test]
+    fn console_status_never_leaks_keys_or_codes() {
+        let store = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\tabc123\n#codes\nhub\tedge-2\tdeadbeef\t9999999999\n#config-version\n7\n";
+        let json = console_status_json(Some(store)).unwrap();
+        assert!(json.contains("\"site\":\"hub\""), "{json}");
+        assert!(json.contains("\"overlay_ip\":\"10.77.0.1\""), "{json}");
+        assert!(json.contains("\"config_version\":7"), "{json}");
+        assert!(!json.contains("AAAAAAAA"), "khoá công khai bị lộ: {json}");
+        assert!(!json.contains("deadbeef"), "băm mã bị lộ: {json}");
+        assert!(!json.contains("abc123"), "vân tay bị lộ: {json}");
+        assert!(!json.contains("203.0.113.10"), "endpoint bị lộ: {json}");
+    }
+
+    #[test]
+    fn console_route_is_read_only_and_labelled() {
+        let (status, _, body) = console_route("POST", "/api/status", None);
+        assert_eq!(status, 405);
+        assert!(body.is_empty() || !String::from_utf8_lossy(&body).contains("edges"));
+        let (status, content_type, body) = console_route("GET", "/", None);
+        assert_eq!(status, 200);
+        assert!(content_type.starts_with("text/html"));
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("DEMO"), "thiếu nhãn DEMO");
+        assert!(
+            html.contains("Chưa có đăng nhập"),
+            "thiếu cảnh báo đăng nhập"
+        );
+        assert!(
+            html.contains("Chưa có site thật"),
+            "thiếu trạng thái trống thật"
+        );
+        let (status, _, _) = console_route("GET", "/khong-co", None);
+        assert_eq!(status, 404);
+        let (status, _, _) = console_route("GET", "/api/status?x=1", None);
+        assert_eq!(status, 200);
     }
 
     #[test]
