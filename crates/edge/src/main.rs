@@ -6,7 +6,7 @@
 //! - `sdwan-edge simulate` — mô phỏng hai đường, một đường chết giữa chừng,
 //!   in quyết định chọn đường của sdwan-core theo từng nhịp đo.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -252,8 +252,10 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
 
 #[allow(deprecated)]
 fn load_or_create_identity(cert_path: &str, key_path: &str) -> (Vec<u8>, Vec<u8>) {
-    if let (Ok(cert), Ok(key)) = (std::fs::read(cert_path), std::fs::read(key_path)) {
-        return (cert, key);
+    match (std::fs::read(cert_path), std::fs::read(key_path)) {
+        (Ok(cert), Ok(key)) => return (cert, key),
+        (Err(_), Err(_)) => {}
+        _ => panic!("chỉ còn một nửa cặp danh tính edge — dừng để tránh mất danh tính đã đăng ký"),
     }
     let certified = rcgen::generate_simple_self_signed(vec!["sdwan-edge".to_string()])
         .expect("generate edge identity");
@@ -306,8 +308,17 @@ fn controller_command(
     let mut reader = BufReader::new(stream);
     let mut lines = Vec::new();
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        if lines.len() > 10_000 {
+            break;
+        }
+        let mut buf = Vec::new();
+        match reader.by_ref().take(8193).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if buf.len() > 8192 => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        match Ok::<usize, std::io::Error>(line.len()) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let line = line.trim_end().to_string();
