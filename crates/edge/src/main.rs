@@ -6,10 +6,14 @@
 //! - `sdwan-edge simulate` — mô phỏng hai đường, một đường chết giữa chừng,
 //!   in quyết định chọn đường của sdwan-core theo từng nhịp đo.
 
-use std::net::UdpSocket;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use sdwan_core::{MetricsSmoother, Path, PathMetrics, PathSelector, SlaProfile};
+use sdwan_core::{
+    render_wireguard_config, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector,
+    SlaProfile,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -21,8 +25,36 @@ fn main() {
             probe(addr, count);
         }
         Some("simulate") => simulate(),
+        Some("enroll") => {
+            // enroll <controller> <site> <edge> <public_key> [endpoint]
+            let (Some(ctrl), Some(site), Some(edge), Some(key)) = (
+                args.get(2),
+                args.get(3),
+                args.get(4),
+                args.get(5),
+            ) else {
+                eprintln!("dùng: enroll <controller> <site> <edge> <public_key> [endpoint]");
+                std::process::exit(2);
+            };
+            let endpoint = args.get(6).map(String::as_str);
+            enroll(ctrl, site, edge, key, endpoint);
+        }
+        Some("wg-config") => {
+            // wg-config <controller> <site> <edge> <private_key_file>
+            // Khoá riêng đọc từ file tại máy edge, không gửi đi đâu.
+            let (Some(ctrl), Some(site), Some(edge), Some(key_file)) = (
+                args.get(2),
+                args.get(3),
+                args.get(4),
+                args.get(5),
+            ) else {
+                eprintln!("dùng: wg-config <controller> <site> <edge> <private_key_file>");
+                std::process::exit(2);
+            };
+            wg_config(ctrl, site, edge, key_file);
+        }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate", env!("CARGO_PKG_VERSION"));
+            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ...", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
     }
@@ -128,4 +160,68 @@ fn simulate() {
             .unwrap_or_else(|| "none".to_string());
         println!("tick {tick:2}: wan-a up={} -> chọn {chosen}", a_raw.up);
     }
+}
+
+fn controller_command(ctrl: &str, command: &str) -> Vec<String> {
+    let mut stream = TcpStream::connect(ctrl).expect("connect controller");
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .expect("send command");
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = line.trim_end().to_string();
+                let done = line == "END" || line.starts_with("OK ") || line.starts_with("ERR");
+                lines.push(line);
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn enroll(ctrl: &str, site: &str, edge: &str, public_key: &str, endpoint: Option<&str>) {
+    let cmd = match endpoint {
+        Some(ep) => format!("ENROLL {site} {edge} {public_key} {ep}"),
+        None => format!("ENROLL {site} {edge} {public_key}"),
+    };
+    for line in controller_command(ctrl, &cmd) {
+        println!("{line}");
+    }
+}
+
+fn wg_config(ctrl: &str, site: &str, edge: &str, private_key_file: &str) {
+    let private_key = std::fs::read_to_string(private_key_file)
+        .expect("read private key file")
+        .trim()
+        .to_string();
+    let mut peers: Vec<EdgeRecord> = Vec::new();
+    for line in controller_command(ctrl, "PEERS") {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() == 6 && f[0] == "PEER" {
+            peers.push(EdgeRecord {
+                site: f[1].to_string(),
+                edge: f[2].to_string(),
+                public_key: f[3].to_string(),
+                overlay_ip: f[4].to_string(),
+                endpoint: if f[5] == "-" {
+                    None
+                } else {
+                    Some(f[5].to_string())
+                },
+            });
+        }
+    }
+    let me = peers
+        .iter()
+        .find(|p| p.site == site && p.edge == edge)
+        .expect("edge chưa đăng ký với controller — chạy enroll trước")
+        .clone();
+    print!("{}", render_wireguard_config(&me, &peers, &private_key, 51820));
 }

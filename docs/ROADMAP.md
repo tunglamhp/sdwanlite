@@ -5,15 +5,19 @@
 - [x] `sdwan-core`: mô hình đường/SLA/chọn đường + test.
 
 ## Giai đoạn 1 — MVP đo và chọn đường (lab)
-- Probe đo latency/jitter/loss trên 2 đường giả lập; số đo lặp lại được.
-- Edge áp chọn đường + failover trong lab (namespace/VM), đo thời gian hội tụ.
-- QoS thoại dưới tải: đo MOS ước lượng trước/sau.
+- [x] Probe UDP đo latency/jitter/loss; EWMA + chống dao động; simulate failover.
+- [ ] Edge áp chọn đường + failover trong lab (namespace/VM), đo thời gian hội tụ.
+- [ ] QoS thoại dưới tải: đo MOS ước lượng trước/sau.
 - Cổng: test xanh + báo cáo số đo lab; chưa chạm mạng thật.
 
 ## Giai đoạn 2 — Overlay + controller tối thiểu
-- WireGuard mesh tự động giữa edge, đăng ký edge bằng mã một lần.
-- Controller: site, chính sách 3 lớp, cấu hình ký số, rollback.
-- Console tối thiểu: trạng thái site/đường, cảnh báo.
+- [x] Controller lab: đăng ký edge, cấp địa chỉ overlay 10.77.0.0/16,
+      sổ đăng ký bền qua khởi động lại, chính sách 3 lớp, danh sách peer.
+- [x] Edge: enroll + sinh cấu hình WireGuard từ peer của controller
+      (khoá riêng ở lại máy edge).
+- [ ] TLS xác thực hai chiều cho kênh điều khiển (bắt buộc trước mạng thật),
+      mã đăng ký một lần, cấu hình ký số + rollback.
+- [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
 - Chỉ khi anh Lâm duyệt, qua Bé Sóng nếu chạm MikroTik, có rollback.
