@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+# Chỉ ký/xác minh từ byte khoá; không cần feature std của thư viện.
+ed25519-dalek = { version = "2", default-features = false }

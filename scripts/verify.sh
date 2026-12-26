@@ -118,7 +118,7 @@ echo "ok: phiên bản $VERSION khớp Cargo.toml, CHANGELOG.md, badge README.md
 bash scripts/size-budget.sh
 NEG_TMP="$(mktemp)"
 head -c 3000000 /dev/zero >"$NEG_TMP"
-if bash scripts/size-budget.sh check "$NEG_TMP" 2500000 >/dev/null 2>&1; then
+if bash scripts/size-budget.sh check "$NEG_TMP" 1560000 >/dev/null 2>&1; then
   rm -f "$NEG_TMP"
   echo "FAIL: kiểm âm ngân sách dung lượng không bắt được file vượt ngân sách" >&2
   exit 1

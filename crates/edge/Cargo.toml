@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 sdwan-core = { path = "../core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-sha2 = "0.10"
-rcgen = "0.13"
+# rcgen chỉ sinh chứng chỉ DER (không PEM); sha2 chỉ cần lõi băm.
+sha2 = { version = "0.10", default-features = false }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 fs2 = "0.4"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }

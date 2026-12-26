@@ -28,6 +28,11 @@ Thêm đăng nhập/phân quyền cho console, vẫn là bản lab, chưa pilot 
   kèm hồ sơ lab tại `docs/screenshots/`, sổ lệch `docs/UI-LEDGER.md`.
 - Kiểm chứng lab dùng cổng động và tự dọn tiến trình/cổng, tránh flake cổng
   cố định. Bằng chứng: `scripts/verify.sh` (9 bước).
+- Thu nhỏ binary Phase 1: release profile tối ưu kích thước + LTO + strip,
+  cắt feature dependency thừa; release+strip edge 1.458.528 B, controller
+  1.553.768 B, ngân sách siết còn 1.560.000/1.665.000 B, vượt là FAIL.
+  Không đổi tính năng hay hành vi bảo mật. Bằng chứng:
+  `docs/LAB-MEASUREMENTS.md`, `scripts/verify.sh`.
 
 Chưa có / chưa chứng minh: TLS tích hợp cho console (hiện HTTP localhost
 lab, phơi mạng cần reverse proxy TLS), pilot mạng thật, áp overlay và QoS
