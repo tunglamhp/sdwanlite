@@ -81,3 +81,23 @@ không flap.
 - Chưa đo: hai đường cùng suy thoái, mất controller giữa failover,
   tải nhiều cuộc gọi đồng thời, đường có băng thông thay đổi nhanh.
 - Pilot mạng thật vẫn cần phê duyệt riêng và số đo nền tại chi nhánh.
+
+## Baseline dung lượng/RAM/khởi động (Phase 0, 2026-12-26)
+
+Đo trên máy vận hành trong lab, binary 0.2.0. RAM là VmRSS lúc rỗi sau
+khởi động, trung vị 3 lần đo; khởi động là thời gian tới khi tiến trình in
+dòng sẵn sàng.
+
+| Hạng mục | Controller (gồm console) | Edge |
+|---|---|---|
+| Binary debug | 30.720.544 B | 27.567.512 B |
+| Binary release | 2.795.360 B | 2.672.840 B |
+| Binary release + strip | 2.236.240 B | 2.135.072 B |
+| Ngân sách release + strip | tối đa 2.750.000 B | tối đa 2.500.000 B |
+| RAM rỗi (VmRSS) | controller 3.808 KiB, console 3.052 KiB | echo 2.708 KiB |
+| Khởi động | controller khoảng 2 ms, console khoảng 54 ms | simulate chạy xong khoảng 1 ms |
+
+Giới hạn: số đo một máy lab, chưa phải số trên thiết bị chi nhánh thật;
+lúc kiểm tra mật khẩu Argon2id dùng thêm khoảng 19 MiB tạm thời mỗi lần
+kiểm tra. Ngân sách được kiểm xác định trong `scripts/verify.sh` qua
+`scripts/size-budget.sh` khi đã build release, kèm kiểm âm.
