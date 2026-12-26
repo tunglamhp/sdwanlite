@@ -112,7 +112,7 @@ impl Registry {
         reg
     }
 
-    fn save(&self) {
+    fn save(&self) -> std::io::Result<()> {
         let mut text = String::new();
         for rec in self.edges.values() {
             text.push_str(&format!(
@@ -127,9 +127,8 @@ impl Registry {
         }
         // Ghi nguyên tử: file tạm rồi đổi tên.
         let tmp = format!("{}.tmp", self.store_path);
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.store_path);
-        }
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &self.store_path)?;
         let mut codes = String::new();
         for c in &self.codes {
             codes.push_str(&format!(
@@ -139,9 +138,8 @@ impl Registry {
         }
         let codes_path = format!("{}.codes.tsv", self.store_path);
         let tmp = format!("{codes_path}.tmp");
-        if std::fs::write(&tmp, codes).is_ok() {
-            let _ = std::fs::rename(&tmp, &codes_path);
-        }
+        std::fs::write(&tmp, codes)?;
+        std::fs::rename(&tmp, &codes_path)
     }
 
     /// Kiểm tra và tiêu huỷ mã một lần cho đúng site/edge. Sai/hết hạn: giữ nguyên.
@@ -155,7 +153,6 @@ impl Registry {
                 && constant_time_eq(&c.code_hash_hex, &hash)
         }) {
             self.codes.remove(pos);
-            self.save();
             true
         } else {
             false
@@ -187,7 +184,6 @@ impl Registry {
                 existing.endpoint = endpoint;
             }
             let ip = existing.overlay_ip.clone();
-            self.save();
             return Ok(ip);
         }
         let ip = self
@@ -205,7 +201,6 @@ impl Registry {
                 cert_fingerprint,
             },
         );
-        self.save();
         Ok(ip)
     }
 }
@@ -219,15 +214,35 @@ fn reload_locked(reg: &mut Registry) {
     reg.allocator = fresh.allocator;
 }
 
-fn store_lock(store: &str) -> std::fs::File {
+fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
     use fs2::FileExt;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .open(format!("{store}.lock"))
-        .expect("open store lock");
-    file.lock_exclusive().expect("lock store");
-    file
+        .open(format!("{store}.lock"))?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+/// Đọc một dòng với trần cứng bộ nhớ: không bao giờ cấp phát quá limit+1.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "line-too-long",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn handle(
@@ -235,17 +250,15 @@ fn handle(
     registry: Arc<Mutex<Registry>>,
 ) {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        if line.len() > 8192 {
-            let _ = reader.get_mut().write_all(b"ERR line-too-long\n");
-            return;
-        }
+        let line = match read_bounded_line(&mut reader, 8192) {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(_) => {
+                let _ = reader.get_mut().write_all(b"ERR line-too-long\n");
+                return;
+            }
+        };
         let peer_fingerprint = reader
             .get_ref()
             .conn
@@ -274,34 +287,37 @@ fn handle(
                 peer_fingerprint.clone(),
             ),
             ["PEERS", site, edge] => {
-                let known = {
-                    let mut reg = registry.lock().unwrap();
-                    reload_locked(&mut reg);
-                    reg.edges
-                        .get(&(site.to_string(), edge.to_string()))
-                        .map(|rec| {
-                            rec.cert_fingerprint.is_some()
-                                && rec.cert_fingerprint == peer_fingerprint
-                        })
-                        .unwrap_or(false)
-                };
-                if !known {
-                    "ERR not-authenticated\n".to_string()
-                } else {
-                    let reg = registry.lock().unwrap();
-                    let mut out = String::new();
-                    for rec in reg.edges.values() {
-                        out.push_str(&format!(
-                            "PEER {} {} {} {} {}\n",
-                            rec.site,
-                            rec.edge,
-                            rec.public_key,
-                            rec.overlay_ip,
-                            rec.endpoint.as_deref().unwrap_or("-")
-                        ));
+                let mut reg = registry.lock().unwrap();
+                match store_lock(&reg.store_path.clone()) {
+                    Err(_) => "ERR storage\n".to_string(),
+                    Ok(_lock) => {
+                        reload_locked(&mut reg);
+                        let known = reg
+                            .edges
+                            .get(&(site.to_string(), edge.to_string()))
+                            .map(|rec| {
+                                rec.cert_fingerprint.is_some()
+                                    && rec.cert_fingerprint == peer_fingerprint
+                            })
+                            .unwrap_or(false);
+                        if !known {
+                            "ERR not-authenticated\n".to_string()
+                        } else {
+                            let mut out = String::new();
+                            for rec in reg.edges.values() {
+                                out.push_str(&format!(
+                                    "PEER {} {} {} {} {}\n",
+                                    rec.site,
+                                    rec.edge,
+                                    rec.public_key,
+                                    rec.overlay_ip,
+                                    rec.endpoint.as_deref().unwrap_or("-")
+                                ));
+                            }
+                            out.push_str("END\n");
+                            out
+                        }
                     }
-                    out.push_str("END\n");
-                    out
                 }
             }
             ["POLICY"] => concat!(
@@ -348,14 +364,38 @@ fn enroll_reply(
         }
     }
     let mut reg = registry.lock().unwrap();
-    let _lock = store_lock(&reg.store_path.clone());
+    let _lock = match store_lock(&reg.store_path.clone()) {
+        Ok(lock) => lock,
+        Err(_) => return "ERR storage\n".to_string(),
+    };
     reload_locked(&mut reg);
-    if !reg.consume_code(site, edge, code) {
+    // Kiểm tra mã tồn tại trước, chỉ tiêu huỷ sau khi enroll thành công
+    // trong bộ nhớ và ghi bền được; thất bại ở bất kỳ bước nào mã còn nguyên.
+    let hash = sha256_hex(code.as_bytes());
+    let code_ok = reg.codes.iter().any(|c| {
+        c.site == site
+            && c.edge == edge
+            && c.expires_unix >= now_unix()
+            && constant_time_eq(&c.code_hash_hex, &hash)
+    });
+    if !code_ok {
         return "ERR invalid-or-expired-code\n".to_string();
     }
     match reg.enroll(site, edge, public_key, endpoint, cert_fingerprint) {
-        Ok(ip) => format!("OK {ip}\n"),
-        Err(e) => format!("{e}\n"),
+        Ok(ip) => {
+            reg.consume_code(site, edge, code);
+            match reg.save() {
+                Ok(()) => format!("OK {ip}\n"),
+                Err(_) => {
+                    reload_locked(&mut reg);
+                    "ERR storage\n".to_string()
+                }
+            }
+        }
+        Err(e) => {
+            reload_locked(&mut reg);
+            format!("{e}\n")
+        }
     }
 }
 
@@ -421,8 +461,12 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
 fn load_or_create_cert(store: &str) -> (Vec<u8>, Vec<u8>) {
     let cert_path = format!("{store}.cert.der");
     let key_path = format!("{store}.key.der");
-    if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-        return (cert, key);
+    match (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+        (Ok(cert), Ok(key)) => return (cert, key),
+        (Err(_), Err(_)) => {}
+        _ => panic!(
+            "chỉ còn một nửa cặp chứng chỉ/khoá controller — dừng để tránh đổi danh tính lặng lẽ"
+        ),
     }
     let certified = rcgen::generate_simple_self_signed(vec!["sdwan-controller".to_string()])
         .expect("generate controller certificate");
@@ -455,7 +499,7 @@ fn issue_code(store: &str, site: &str, edge: &str) {
         &hex[16..24],
         &hex[24..32]
     );
-    let _lock = store_lock(store);
+    let _lock = store_lock(store).expect("lock store for issue-code");
     let mut reg = Registry::load(store);
     // Mã mới thay mã cũ chưa dùng của cùng edge.
     reg.codes.retain(|c| !(c.site == site && c.edge == edge));
@@ -465,7 +509,7 @@ fn issue_code(store: &str, site: &str, edge: &str) {
         code_hash_hex: sha256_hex(code.as_bytes()),
         expires_unix: now_unix() + 24 * 3600,
     });
-    reg.save();
+    reg.save().expect("persist issued code");
     println!("{code}");
 }
 
@@ -529,5 +573,26 @@ fn main() {
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_line_rejects_oversized_without_newline() {
+        let data = vec![b'a'; 100_000];
+        let mut reader = std::io::BufReader::new(&data[..]);
+        assert!(read_bounded_line(&mut reader, 8192).is_err());
+    }
+
+    #[test]
+    fn bounded_line_accepts_normal_line() {
+        let mut reader = std::io::BufReader::new(&b"PING\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 8192).unwrap().as_deref(),
+            Some("PING\n")
+        );
     }
 }
