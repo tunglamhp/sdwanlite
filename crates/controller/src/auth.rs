@@ -1,0 +1,817 @@
+//! Đăng nhập/phân quyền cho console lab.
+//!
+//! - Mật khẩu băm Argon2id bằng thư viện `argon2` (không tự chế), lưu dạng
+//!   chuỗi PHC trong file `<store>.auth.tsv` quyền 0600, ghi nguyên tử
+//!   (tmp + fsync + rename + sync thư mục) dưới khoá file.
+//! - Admin đầu tiên tạo bằng mã thiết lập một lần in ra console máy chủ khi
+//!   chưa có tài khoản nào; không có mật khẩu mặc định. Mã chỉ lưu dạng băm
+//!   trong bộ nhớ, hết hạn sau 60 phút, dùng một lần rồi huỷ.
+//! - Phiên: token ngẫu nhiên 32 byte từ /dev/urandom, phía máy chủ chỉ lưu
+//!   băm SHA-256 của token và của CSRF token; cookie HttpOnly +
+//!   SameSite=Strict (thêm Secure khi chạy sau TLS, xem main.rs).
+//! - Chống dò mật khẩu: khoá tạm theo tên đăng nhập + địa chỉ nguồn sau
+//!   một số lần sai; lỗi đăng nhập dùng chung một câu, không lộ tài khoản
+//!   có tồn tại hay không (tài khoản không tồn tại vẫn kiểm tra với một
+//!   băm giả để thời gian phản hồi tương đương).
+//! - Audit log `<store>.audit.log` (0600): đăng nhập thành/bại, tạo tài
+//!   khoản, đổi quyền/mật khẩu, xoá tài khoản, đăng xuất. Không bao giờ ghi
+//!   mật khẩu hay token vào audit log.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use sha2::{Digest, Sha256};
+
+pub const SESSION_COOKIE: &str = "sdwan_session";
+pub const SETUP_TTL_SECS: u64 = 3600;
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 8 * 3600;
+pub const DEFAULT_LOCK_THRESHOLD: u32 = 5;
+pub const DEFAULT_LOCK_SECS: u64 = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Admin,
+    Viewer,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Viewer => "viewer",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Role> {
+        match text {
+            "admin" => Some(Role::Admin),
+            "viewer" => Some(Role::Viewer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Account {
+    pub username: String,
+    pub role: Role,
+    /// Chuỗi PHC Argon2id; không bao giờ xuất ra API/log.
+    pub phc: String,
+    pub created_unix: u64,
+}
+
+pub fn accounts_path(store: &str) -> String {
+    format!("{store}.auth.tsv")
+}
+
+pub fn audit_path(store: &str) -> String {
+    format!("{store}.audit.log")
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// So sánh hằng-thời-gian cho băm token/mã thiết lập/CSRF.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .expect("read /dev/urandom");
+    buf
+}
+
+fn random_hex<const N: usize>() -> String {
+    random_bytes::<N>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Tên đăng nhập: 3-32 ký tự chữ/số và `.` `_` `-`, không khoảng trắng.
+pub fn valid_username(name: &str) -> bool {
+    (3..=32).contains(&name.chars().count())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Mật khẩu: 10-128 ký tự, không ký tự điều khiển. Không ép quy tắc phức
+/// tạp khó nhớ; độ dài là yếu tố chính, kèm Argon2id + khoá dò mật khẩu.
+pub fn valid_password(pw: &str) -> bool {
+    let count = pw.chars().count();
+    (10..=128).contains(&count) && !pw.chars().any(|c| c.is_control())
+}
+
+pub fn hash_password(pw: &str) -> Result<String, String> {
+    let salt = SaltString::encode_b64(&random_bytes::<16>())
+        .map_err(|e| format!("không tạo được muối băm mật khẩu: {e}"))?;
+    // Argon2::default() = Argon2id, m=19456 KiB, t=2, p=1.
+    Argon2::default()
+        .hash_password(pw.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("không băm được mật khẩu: {e}"))
+}
+
+pub fn verify_password(pw: &str, phc: &str) -> bool {
+    match PasswordHash::new(phc) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(pw.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Nạp tài khoản từ đĩa. Chưa có file = chưa có tài khoản. Dòng hỏng =
+/// lỗi rõ ràng (fail-closed), không bỏ qua lặng lẽ.
+pub fn load_accounts(store: &str) -> Result<Vec<Account>, String> {
+    let path = accounts_path(store);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("không đọc được file tài khoản: {e}")),
+    };
+    let mut accounts = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let lineno = idx + 1;
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 4 {
+            return Err(format!("file tài khoản hỏng dòng {lineno}: cần 4 trường"));
+        }
+        if !valid_username(f[0]) {
+            return Err(format!(
+                "file tài khoản hỏng dòng {lineno}: tên không hợp lệ"
+            ));
+        }
+        let role = Role::parse(f[1])
+            .ok_or_else(|| format!("file tài khoản hỏng dòng {lineno}: quyền không hợp lệ"))?;
+        if !f[2].starts_with("$argon2id$") || PasswordHash::new(f[2]).is_err() {
+            return Err(format!(
+                "file tài khoản hỏng dòng {lineno}: băm không hợp lệ"
+            ));
+        }
+        let created_unix = f[3]
+            .parse::<u64>()
+            .map_err(|_| format!("file tài khoản hỏng dòng {lineno}: thời gian không phải số"))?;
+        if accounts
+            .iter()
+            .any(|a: &Account| a.username.eq_ignore_ascii_case(f[0]))
+        {
+            return Err(format!(
+                "file tài khoản hỏng dòng {lineno}: trùng tên đăng nhập"
+            ));
+        }
+        accounts.push(Account {
+            username: f[0].to_string(),
+            role,
+            phc: f[2].to_string(),
+            created_unix,
+        });
+    }
+    Ok(accounts)
+}
+
+/// Ghi tài khoản nguyên tử: tmp cùng thư mục (0600 ngay từ đầu) + fsync +
+/// rename + sync thư mục, giống sổ đăng ký.
+pub fn save_accounts(store: &str, accounts: &[Account]) -> std::io::Result<()> {
+    let path = accounts_path(store);
+    let mut text = String::new();
+    for a in accounts {
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            a.username,
+            a.role.as_str(),
+            a.phc,
+            a.created_unix
+        ));
+    }
+    let tmp = format!("{path}.tmp{}", std::process::id());
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    let parent = std::path::Path::new(&path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Khoá file cho mọi thay đổi tài khoản: hai tiến trình console không ghi
+/// đè lẫn nhau.
+pub fn accounts_lock(store: &str) -> std::io::Result<std::fs::File> {
+    use fs2::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("{}.lock", accounts_path(store)))?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn sanitize_audit_field(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "-".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Ghi một dòng audit: `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
+/// Chỉ nhận tên đăng nhập/sự kiện/kết quả — không có tham số nào cho mật
+/// khẩu hay token, nên không thể ghi nhầm secret vào đây.
+pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
+    let path = audit_path(store);
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        now_unix(),
+        sanitize_audit_field(event),
+        sanitize_audit_field(actor),
+        sanitize_audit_field(target),
+        sanitize_audit_field(result)
+    );
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut file) => {
+            if file.write_all(line.as_bytes()).is_ok() {
+                let _ = file.sync_all();
+            }
+        }
+        Err(e) => eprintln!("không ghi được audit log: {e}"),
+    }
+}
+
+struct Session {
+    username: String,
+    csrf_hash: String,
+    expires_unix: u64,
+}
+
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    locked_until: u64,
+    last_unix: u64,
+}
+
+/// Trạng thái đăng nhập trong bộ nhớ của một tiến trình console: phiên,
+/// bộ đếm dò mật khẩu, mã thiết lập đang chờ. Tài khoản nằm trên đĩa.
+pub struct AuthState {
+    sessions: HashMap<String, Session>,
+    failures: HashMap<String, Failures>,
+    setup_hash: Option<String>,
+    setup_expires_unix: u64,
+    /// Băm giả để kiểm tra mật khẩu của tài khoản không tồn tại, giữ thời
+    /// gian phản hồi tương đương tài khoản thật.
+    pub dummy_phc: String,
+    pub session_ttl_secs: u64,
+    pub lock_threshold: u32,
+    pub lock_secs: u64,
+}
+
+impl AuthState {
+    /// Tạo trạng thái; nếu chưa có tài khoản nào thì sinh mã thiết lập một
+    /// lần và trả mã rõ để in ra console máy chủ (nơi duy nhất mã xuất hiện).
+    pub fn new(
+        has_accounts: bool,
+        session_ttl_secs: u64,
+        lock_threshold: u32,
+        lock_secs: u64,
+    ) -> (Self, Option<String>) {
+        let dummy_phc = hash_password(&random_hex::<16>())
+            .expect("hash dummy password for timing equalisation");
+        let mut state = AuthState {
+            sessions: HashMap::new(),
+            failures: HashMap::new(),
+            setup_hash: None,
+            setup_expires_unix: 0,
+            dummy_phc,
+            session_ttl_secs: session_ttl_secs.max(1),
+            lock_threshold: lock_threshold.max(1),
+            lock_secs: lock_secs.max(1),
+        };
+        let setup_code = if has_accounts {
+            None
+        } else {
+            let hex = random_hex::<16>();
+            let code = format!(
+                "{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..16],
+                &hex[16..24],
+                &hex[24..32]
+            );
+            state.setup_hash = Some(sha256_hex(code.as_bytes()));
+            state.setup_expires_unix = now_unix() + SETUP_TTL_SECS;
+            Some(code)
+        };
+        (state, setup_code)
+    }
+
+    /// Kiểm tra mã thiết lập mà chưa tiêu huỷ (tiêu huỷ sau khi ghi tài
+    /// khoản đầu tiên thành công, tránh đốt mã khi lưu thất bại).
+    pub fn check_setup_code(&self, code: &str) -> bool {
+        match &self.setup_hash {
+            Some(hash) => {
+                self.setup_expires_unix >= now_unix()
+                    && constant_time_eq(hash, &sha256_hex(code.trim().as_bytes()))
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear_setup_code(&mut self) {
+        self.setup_hash = None;
+        self.setup_expires_unix = 0;
+    }
+
+    /// Kiểm tra và tiêu huỷ mã thiết lập. Sai/hết hạn/đã dùng đều false.
+    #[cfg(test)]
+    pub fn consume_setup_code(&mut self, code: &str) -> bool {
+        let ok = self.check_setup_code(code);
+        if ok {
+            self.clear_setup_code();
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    pub fn setup_pending(&self) -> bool {
+        self.setup_hash.is_some() && self.setup_expires_unix >= now_unix()
+    }
+
+    fn failure_key(username: &str, source_ip: &str) -> String {
+        format!("{}|{}", username.to_ascii_lowercase(), source_ip)
+    }
+
+    /// Đang bị khoá tạm vì dò mật khẩu?
+    pub fn is_locked(&self, username: &str, source_ip: &str) -> bool {
+        self.failures
+            .get(&Self::failure_key(username, source_ip))
+            .map(|f| f.locked_until > now_unix())
+            .unwrap_or(false)
+    }
+
+    /// Ghi một lần đăng nhập sai; trả true nếu lần này kích hoạt khoá tạm.
+    pub fn record_failure(&mut self, username: &str, source_ip: &str) -> bool {
+        // Trần bộ nhớ: tên đăng nhập bịa hàng loạt không làm phình bảng đếm
+        // vô hạn; mục cũ hơn một giờ và không còn khoá bị dọn trước.
+        if self.failures.len() > 4096 {
+            let cutoff = now_unix().saturating_sub(3600);
+            self.failures
+                .retain(|_, f| f.locked_until > now_unix() || f.last_unix > cutoff);
+        }
+        let entry = self
+            .failures
+            .entry(Self::failure_key(username, source_ip))
+            .or_default();
+        entry.last_unix = now_unix();
+        if entry.locked_until > now_unix() {
+            return true;
+        }
+        entry.count += 1;
+        if entry.count >= self.lock_threshold {
+            entry.locked_until = now_unix() + self.lock_secs;
+            entry.count = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_failures(&mut self, username: &str, source_ip: &str) {
+        self.failures
+            .remove(&Self::failure_key(username, source_ip));
+    }
+
+    /// Tạo phiên mới; trả (token phiên, CSRF token) dạng rõ để gửi cho
+    /// trình duyệt một lần — máy chủ chỉ giữ băm của cả hai.
+    pub fn create_session(&mut self, username: &str) -> (String, String) {
+        let now = now_unix();
+        self.sessions.retain(|_, s| s.expires_unix > now);
+        let tok = random_hex::<32>();
+        let csrf = random_hex::<32>();
+        self.sessions.insert(
+            sha256_hex(tok.as_bytes()),
+            Session {
+                username: username.to_string(),
+                csrf_hash: sha256_hex(csrf.as_bytes()),
+                expires_unix: now + self.session_ttl_secs,
+            },
+        );
+        (tok, csrf)
+    }
+
+    /// Tên đăng nhập của phiên còn hạn, nếu có. Phiên hết hạn bị xoá luôn.
+    pub fn session_username(&mut self, tok: &str) -> Option<String> {
+        let key = sha256_hex(tok.as_bytes());
+        match self.sessions.get(&key) {
+            Some(s) if s.expires_unix > now_unix() => Some(s.username.clone()),
+            Some(_) => {
+                self.sessions.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn check_csrf(&self, tok: &str, csrf: &str) -> bool {
+        match self.sessions.get(&sha256_hex(tok.as_bytes())) {
+            Some(s) if s.expires_unix > now_unix() => {
+                constant_time_eq(&s.csrf_hash, &sha256_hex(csrf.as_bytes()))
+            }
+            _ => false,
+        }
+    }
+
+    /// Sinh CSRF token mới cho phiên còn hạn và trả dạng rõ một lần. Dùng
+    /// khi trình duyệt tải lại trang: máy chủ chỉ giữ băm nên không thể trả
+    /// lại token cũ; token cũ hết hiệu lực ngay.
+    pub fn rotate_csrf(&mut self, tok: &str) -> Option<String> {
+        let key = sha256_hex(tok.as_bytes());
+        match self.sessions.get_mut(&key) {
+            Some(s) if s.expires_unix > now_unix() => {
+                let csrf = random_hex::<32>();
+                s.csrf_hash = sha256_hex(csrf.as_bytes());
+                Some(csrf)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn destroy_session(&mut self, tok: &str) {
+        self.sessions.remove(&sha256_hex(tok.as_bytes()));
+    }
+
+    /// Huỷ mọi phiên của một tài khoản (đổi/đặt lại mật khẩu, xoá tài khoản).
+    pub fn destroy_user_sessions(&mut self, username: &str) {
+        self.sessions
+            .retain(|_, s| !s.username.eq_ignore_ascii_case(username));
+    }
+}
+
+/// Lấy giá trị cookie theo tên từ header Cookie.
+pub fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
+    let header = header?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some((key, value)) = part.split_once('=') {
+            if key.trim() == name {
+                let value = value.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Phân tích JSON object phẳng chỉ gồm giá trị chuỗi (đủ cho các API đăng
+/// nhập/quản trị). Từ chối: không phải object, giá trị không phải chuỗi,
+/// trùng khoá, ký tự thừa sau object, escape hỏng. Hỗ trợ đầy đủ escape
+/// JSON kể cả \uXXXX và cặp surrogate.
+pub fn parse_flat_json_object(text: &str) -> Option<HashMap<String, String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0usize;
+    fn skip_ws(chars: &[char], pos: &mut usize) {
+        while *pos < chars.len() && chars[*pos].is_whitespace() {
+            *pos += 1;
+        }
+    }
+    fn parse_string(chars: &[char], pos: &mut usize) -> Option<String> {
+        if chars.get(*pos) != Some(&'"') {
+            return None;
+        }
+        *pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = *chars.get(*pos)?;
+            *pos += 1;
+            match c {
+                '"' => return Some(out),
+                '\\' => {
+                    let esc = *chars.get(*pos)?;
+                    *pos += 1;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hex = |chars: &[char], pos: &mut usize| -> Option<u32> {
+                                let mut value = 0u32;
+                                for _ in 0..4 {
+                                    let d = chars.get(*pos)?.to_digit(16)?;
+                                    value = value * 16 + d;
+                                    *pos += 1;
+                                }
+                                Some(value)
+                            };
+                            let first = hex(chars, pos)?;
+                            if (0xD800..0xDC00).contains(&first) {
+                                // Cặp surrogate: phải có \uXXXX thấp đi kèm.
+                                if chars.get(*pos) != Some(&'\\')
+                                    || chars.get(*pos + 1) != Some(&'u')
+                                {
+                                    return None;
+                                }
+                                *pos += 2;
+                                let second = hex(chars, pos)?;
+                                if !(0xDC00..0xE000).contains(&second) {
+                                    return None;
+                                }
+                                let cp = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+                                out.push(char::from_u32(cp)?);
+                            } else if (0xDC00..0xE000).contains(&first) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(first)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c if (c as u32) < 0x20 => return None,
+                c => out.push(c),
+            }
+        }
+    }
+    skip_ws(&chars, &mut pos);
+    if chars.get(pos) != Some(&'{') {
+        return None;
+    }
+    pos += 1;
+    let mut map = HashMap::new();
+    skip_ws(&chars, &mut pos);
+    if chars.get(pos) == Some(&'}') {
+        pos += 1;
+        skip_ws(&chars, &mut pos);
+        return if pos == chars.len() { Some(map) } else { None };
+    }
+    loop {
+        skip_ws(&chars, &mut pos);
+        let key = parse_string(&chars, &mut pos)?;
+        skip_ws(&chars, &mut pos);
+        if chars.get(pos) != Some(&':') {
+            return None;
+        }
+        pos += 1;
+        skip_ws(&chars, &mut pos);
+        let value = parse_string(&chars, &mut pos)?;
+        if map.insert(key, value).is_some() {
+            return None;
+        }
+        skip_ws(&chars, &mut pos);
+        match chars.get(pos) {
+            Some(',') => pos += 1,
+            Some('}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_ws(&chars, &mut pos);
+    if pos == chars.len() {
+        Some(map)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("sdwan-auth-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("reg.tsv").to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn argon2id_hash_verify_roundtrip() {
+        let pw = "mat-khau-du-dai-123";
+        let phc = hash_password(pw).unwrap();
+        assert!(phc.starts_with("$argon2id$"), "{phc}");
+        assert!(!phc.contains(pw));
+        assert!(verify_password(pw, &phc));
+        assert!(!verify_password("mat-khau-sai-hoan-toan", &phc));
+        assert!(!verify_password(pw, "khong-phai-phc"));
+        // Cùng mật khẩu, muối khác nhau -> băm khác nhau.
+        assert_ne!(phc, hash_password(pw).unwrap());
+    }
+
+    #[test]
+    fn username_and_password_rules() {
+        assert!(valid_username("admin"));
+        assert!(valid_username("nguoi.xem-1_2"));
+        assert!(!valid_username("ab"));
+        assert!(!valid_username("co khoang trang"));
+        assert!(!valid_username("tab\ttrong-ten"));
+        assert!(!valid_username(&"a".repeat(33)));
+        assert!(valid_password("du-dai-10-ky-tu"));
+        assert!(!valid_password("ngan"));
+        assert!(!valid_password("co\nxuong-dong-trong-mat-khau"));
+    }
+
+    #[test]
+    fn accounts_roundtrip_atomic_0600_and_malformed_loud() {
+        let store = temp_store("roundtrip");
+        assert!(load_accounts(&store).unwrap().is_empty());
+        let accounts = vec![Account {
+            username: "admin".to_string(),
+            role: Role::Admin,
+            phc: hash_password("mat-khau-du-dai-123").unwrap(),
+            created_unix: 123,
+        }];
+        save_accounts(&store, &accounts).unwrap();
+        let loaded = load_accounts(&store).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].username, "admin");
+        assert_eq!(loaded[0].role, Role::Admin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(accounts_path(&store))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::write(accounts_path(&store), "hong\n").unwrap();
+        assert!(load_accounts(&store).is_err());
+    }
+
+    #[test]
+    fn setup_code_one_time_only_when_no_accounts() {
+        let (mut state, code) = AuthState::new(false, 3600, 5, 300);
+        let code = code.expect("chưa có tài khoản phải có mã thiết lập");
+        assert!(state.setup_pending());
+        assert!(!state.consume_setup_code("sai-ma-hoan-toan-0000"));
+        assert!(state.consume_setup_code(&code));
+        assert!(!state.consume_setup_code(&code), "mã dùng lại được");
+        let (state2, code2) = AuthState::new(true, 3600, 5, 300);
+        assert!(code2.is_none(), "đã có tài khoản không sinh mã thiết lập");
+        assert!(!state2.setup_pending());
+    }
+
+    #[test]
+    fn session_lifecycle_csrf_and_expiry() {
+        let (mut state, _) = AuthState::new(true, 3600, 5, 300);
+        let (tok, csrf) = state.create_session("admin");
+        assert_eq!(tok.len(), 64);
+        assert_eq!(state.session_username(&tok).as_deref(), Some("admin"));
+        assert!(state.check_csrf(&tok, &csrf));
+        assert!(!state.check_csrf(&tok, "csrf-sai"));
+        assert!(!state.check_csrf("token-sai", &csrf));
+        // Máy chủ chỉ giữ băm: token rõ không nằm trong khoá phiên.
+        assert!(!state.sessions.contains_key(&tok));
+        state.destroy_session(&tok);
+        assert!(state.session_username(&tok).is_none());
+        // Đổi mật khẩu huỷ mọi phiên của tài khoản, phiên người khác còn.
+        let (tok_a, _) = state.create_session("admin");
+        let (tok_b, _) = state.create_session("nguoi-xem");
+        state.destroy_user_sessions("ADMIN");
+        assert!(state.session_username(&tok_a).is_none());
+        assert_eq!(state.session_username(&tok_b).as_deref(), Some("nguoi-xem"));
+        // Hết hạn: TTL 0 bị kẹp tối thiểu 1 giây nên sửa trực tiếp hạn.
+        let key = sha256_hex(tok_b.as_bytes());
+        state.sessions.get_mut(&key).unwrap().expires_unix = now_unix() - 1;
+        assert!(state.session_username(&tok_b).is_none());
+    }
+
+    #[test]
+    fn lockout_after_threshold_and_clear_on_success() {
+        let (mut state, _) = AuthState::new(true, 3600, 3, 300);
+        assert!(!state.record_failure("admin", "127.0.0.1"));
+        assert!(!state.record_failure("admin", "127.0.0.1"));
+        assert!(!state.is_locked("admin", "127.0.0.1"));
+        assert!(state.record_failure("admin", "127.0.0.1"));
+        assert!(state.is_locked("admin", "127.0.0.1"));
+        assert!(
+            state.is_locked("ADMIN", "127.0.0.1"),
+            "không phân biệt hoa thường"
+        );
+        assert!(!state.is_locked("admin", "10.0.0.9"), "khoá theo nguồn");
+        state.clear_failures("admin", "127.0.0.1");
+        assert!(!state.is_locked("admin", "127.0.0.1"));
+    }
+
+    #[test]
+    fn flat_json_parser_strict() {
+        let map =
+            parse_flat_json_object(r#"{"username":"admin","note":"a\"b\\c\ndAé😀"}"#).unwrap();
+        assert_eq!(map["username"], "admin");
+        assert_eq!(map["note"], "a\"b\\c\ndAé😀");
+        assert!(parse_flat_json_object("{}").unwrap().is_empty());
+        for bad in [
+            "",
+            "[]",
+            "{\"a\":1}",
+            "{\"a\":\"b\",\"a\":\"c\"}",
+            "{\"a\":\"b\"} thua",
+            "{\"a\":\"b\"",
+            "{\"a\":\"\\uD800\"}",
+            "{\"a\":\"\\x\"}",
+        ] {
+            assert!(parse_flat_json_object(bad).is_none(), "phải từ chối: {bad}");
+        }
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        assert_eq!(
+            cookie_value(Some("a=1; sdwan_session=abc123; b=2"), SESSION_COOKIE).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(cookie_value(Some("a=1"), SESSION_COOKIE), None);
+        assert_eq!(cookie_value(None, SESSION_COOKIE), None);
+        assert_eq!(cookie_value(Some("sdwan_session="), SESSION_COOKIE), None);
+    }
+
+    #[test]
+    fn audit_log_has_events_without_secrets() {
+        let store = temp_store("audit");
+        append_audit(&store, "login_fail", "admin", "-", "rejected");
+        append_audit(&store, "user_create", "admin", "nguoi-xem", "ok");
+        let text = std::fs::read_to_string(audit_path(&store)).unwrap();
+        assert!(text.contains("login_fail\tadmin"));
+        assert!(text.contains("user_create\tadmin\tnguoi-xem\tok"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(audit_path(&store))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+}

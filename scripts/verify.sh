@@ -54,6 +54,26 @@ if grep -RInEi --exclude-dir=target \
   exit 1
 fi
 echo "ok: nội dung công khai chỉ về SDWANLITE"
+# Nội dung thương mại thuộc phạm vi riêng tư, không nằm trong cây công khai:
+# nhắc gói/giá/tính năng thương mại ở bất kỳ file công khai nào là FAIL.
+COMMERCIAL_PATTERN='commercial|thương mại|trả phí|product-tiers|multi-tenant|gói free|bản free|bảng giá|giá bán'
+if grep -RInEi --exclude-dir=target --exclude-dir=screenshots \
+  -e "$COMMERCIAL_PATTERN" \
+  crates docs assets README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
+  echo "FAIL: cây công khai chứa nội dung thương mại thuộc phạm vi riêng tư" >&2
+  exit 1
+fi
+# Kiểm âm: chèn thử một dòng vi phạm vào file tạm, quét phải bắt đúng;
+# file tạm bị xoá ngay, cây công khai không đổi.
+NEG_TMP="$(mktemp)"
+printf 'noi dung thu nghiem: %s\n' 'commercial' >"$NEG_TMP"
+if ! grep -qiE -e "$COMMERCIAL_PATTERN" "$NEG_TMP"; then
+  rm -f "$NEG_TMP"
+  echo "FAIL: kiểm âm quét nội dung thương mại không bắt được dòng chèn thử" >&2
+  exit 1
+fi
+rm -f "$NEG_TMP"
+echo "ok: cây công khai không chứa nội dung thương mại (kiểm âm bắt đúng dòng chèn thử)"
 # Quy ước tên: hiển thị sản phẩm viết hoa SDWANLITE; dạng thường sdwanlite
 # chỉ dành cho tên kỹ thuật (repo/crate/binary/lệnh/đường dẫn/chuỗi giao
 # thức). Tài liệu hiển thị và console UI không được còn dạng thường.
