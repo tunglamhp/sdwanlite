@@ -13,6 +13,7 @@
     --ok:#0e6b3a; --ok-bg:#e2f2e7;
     --warn-text:#5c3d00; --warn-bg:#fff0c9; --warn-border:#b97e06;
     --demo-text:#4a2d82; --demo-bg:#ece4fb;
+    --err-text:#8c1d18; --err-bg:#fdeceb; --err-border:#c0392b;
     --shadow:0 1px 3px rgba(20,32,46,.14);
     color-scheme:light;
   }
@@ -24,6 +25,7 @@
       --ok:#5fd598; --ok-bg:#123524;
       --warn-text:#ffd98a; --warn-bg:#3a2c07; --warn-border:#d9a441;
       --demo-text:#d6c2ff; --demo-bg:#2c1e52;
+      --err-text:#ffb4ab; --err-bg:#3d1614; --err-border:#e5736a;
       --shadow:0 1px 3px rgba(0,0,0,.5);
       color-scheme:dark;
     }
@@ -35,6 +37,7 @@
     --ok:#5fd598; --ok-bg:#123524;
     --warn-text:#ffd98a; --warn-bg:#3a2c07; --warn-border:#d9a441;
     --demo-text:#d6c2ff; --demo-bg:#2c1e52;
+    --err-text:#ffb4ab; --err-bg:#3d1614; --err-border:#e5736a;
     --shadow:0 1px 3px rgba(0,0,0,.5);
     color-scheme:dark;
   }
@@ -54,21 +57,29 @@
   :root[data-theme="dark"] .logo-dark{display:block}
   h1{font-size:28px;line-height:1.2;margin:0;letter-spacing:-.01em}
   .sub{color:var(--muted);margin:2px 0 0}
-  .head-actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+  .head-actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .user-chip{color:var(--muted);font-weight:600}
   button{min-height:44px;min-width:44px;padding:10px 18px;border-radius:12px;
     border:1px solid var(--border);background:var(--surface);color:var(--text);
     font:inherit;font-weight:600;cursor:pointer}
   button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
-  button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+  button.danger{color:var(--err-text);border-color:var(--err-border)}
+  button:focus-visible,input:focus-visible,select:focus-visible{
+    outline:3px solid var(--accent);outline-offset:2px}
+  button[disabled]{opacity:.55;cursor:wait}
   .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;
     font-weight:700;vertical-align:middle}
   .badge.lab{background:var(--warn-bg);color:var(--warn-text);border:1px solid var(--warn-border)}
   .badge.demo{background:var(--demo-bg);color:var(--demo-text)}
   .badge.ok{background:var(--ok-bg);color:var(--ok)}
+  .badge.role{background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
   .notice{margin:20px 0 0;padding:14px 16px;border-radius:12px;
     background:var(--warn-bg);color:var(--warn-text);
     border:1px solid var(--warn-border)}
   .notice p{margin:0}
+  .alert{margin:16px 0 0;padding:12px 16px;border-radius:12px;
+    background:var(--err-bg);color:var(--err-text);border:1px solid var(--err-border)}
+  .alert.ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok)}
   section{margin-top:32px}
   h2{font-size:21px;line-height:1.3;margin:0 0 4px}
   .lead{color:var(--muted);margin:0 0 16px;max-width:72ch}
@@ -81,15 +92,27 @@
   .num{font-variant-numeric:tabular-nums}
   table{width:100%;border-collapse:collapse;background:var(--surface);
     border:1px solid var(--border);border-radius:16px;overflow:hidden}
-  caption{text-align:left;font-weight:700;padding:0 0 8px}
+  caption{text-align:left;font-weight:700;padding:0 0 8px 2px}
   th,td{padding:10px 16px;text-align:left;border-top:1px solid var(--border);
     vertical-align:top}
   th{background:var(--surface-2);font-size:14px}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   .table-scroll{overflow-x:auto;border-radius:16px}
+  table.users th:first-child{width:55%}
   .empty{background:var(--surface);border:1px dashed var(--border);border-radius:16px;
     padding:24px 16px;text-align:center;color:var(--muted)}
   .empty strong{color:var(--text);display:block;font-size:17px;margin-bottom:4px}
+  .auth-box{max-width:440px;margin:40px auto 0}
+  .auth-box .card{padding:24px}
+  form{display:grid;gap:14px;margin-top:16px}
+  label{display:grid;gap:6px;font-weight:600}
+  .hint{font-weight:400;color:var(--muted);font-size:14px}
+  input,select{min-height:44px;padding:10px 12px;border-radius:12px;width:100%;
+    border:1px solid var(--border);background:var(--surface);color:var(--text);
+    font:inherit}
+  .form-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .form-actions{display:flex;gap:8px;flex-wrap:wrap}
+  [hidden]{display:none!important}
   footer{margin-top:40px;color:var(--muted);font-size:14px;
     border-top:1px solid var(--border);padding-top:16px}
   @media (max-width:560px){
@@ -99,8 +122,11 @@
     header img{width:40px;height:40px}
     .head-actions{margin-left:0;width:100%}
     .head-actions button{flex:1}
+    .user-chip{width:100%}
     th,td{padding:10px 8px}
     table{font-size:15px}
+    .form-row{grid-template-columns:1fr}
+    .auth-box{margin-top:24px}
   }
 </style>
 </head>
@@ -116,72 +142,202 @@
       </div>
     </div>
     <div class="head-actions">
+      <span class="user-chip" id="user-chip" hidden></span>
       <button type="button" id="theme-toggle" aria-label="Chuyển sáng / tối">Sáng / Tối</button>
-      <button type="button" class="primary" id="refresh">Tải lại trạng thái</button>
+      <button type="button" class="primary" id="refresh" hidden>Tải lại trạng thái</button>
+      <button type="button" id="logout" hidden>Đăng xuất</button>
     </div>
   </header>
 
   <div class="notice" role="note">
-    <p><strong>Console lab, chỉ đọc.</strong> Chưa có đăng nhập và phân quyền —
-    chỉ dùng trong lab hoặc trên máy của chính bạn (localhost), không mở ra
-    mạng thật. Pilot chi nhánh thật vẫn đang bị chặn (BLOCK) chờ phê duyệt riêng.</p>
+    <p><strong>Console lab, có đăng nhập.</strong> Kết nối trên máy này
+    (localhost) chưa được mã hoá; muốn mở ra mạng phải đặt console sau lớp
+    mã hoá TLS. Pilot chi nhánh thật vẫn đang bị chặn (BLOCK) chờ phê duyệt riêng.</p>
   </div>
 
-  <section aria-labelledby="real-h">
-    <h2 id="real-h">Chi nhánh của bạn</h2>
-    <p class="lead">Trạng thái thật đọc từ sổ đăng ký của controller.
-      Số liệu kỹ thuật nằm ở cột phải, sau phần dễ hiểu.</p>
-    <div id="real-body">
-      <div class="empty"><strong>Đang tải…</strong>Đọc trạng thái từ controller.</div>
-    </div>
-  </section>
+  <div id="alert" class="alert" role="alert" hidden></div>
 
-  <section aria-labelledby="demo-h">
-    <h2 id="demo-h">Xem trước giao diện <span class="badge demo">DEMO</span></h2>
-    <p class="lead">Dữ liệu mẫu cố định để xem cách console trình bày khi đã có
-      chi nhánh. Đây là <strong>DEMO</strong>, không phải số đo trực tiếp và
-      không tự cập nhật.</p>
-
-    <div class="grid">
-      <div class="card">
-        <h3>Trụ sở chính <span class="badge demo">DEMO</span></h3>
-        <p><span class="badge ok">Thông suốt</span></p>
-        <p>Đang đi đường chính. Thoại và phần mềm nghiệp vụ ổn định.</p>
-        <p class="num">Độ trễ 18 ms · mất gói 0,0%</p>
-      </div>
-      <div class="card">
-        <h3>Chi nhánh A <span class="badge demo">DEMO</span></h3>
-        <p><span class="badge ok">Đã chuyển đường dự phòng</span></p>
-        <p>Đường chính suy thoái, hệ thống tự chuyển sang đường dự phòng.</p>
-        <p class="num">Độ trễ 42 ms · mất gói 0,2%</p>
-      </div>
-      <div class="card">
-        <h3>Chi nhánh B <span class="badge demo">DEMO</span></h3>
-        <p><span class="badge ok">Thông suốt</span></p>
-        <p>Đang đi đường chính, đường dự phòng sẵn sàng.</p>
-        <p class="num">Độ trễ 25 ms · mất gói 0,0%</p>
-      </div>
+  <!-- Màn thiết lập đầu tiên -->
+  <div class="auth-box" id="setup-view" hidden>
+    <div class="card">
+      <h2>Tạo tài khoản quản trị đầu tiên</h2>
+      <p class="lead">Hệ thống chưa có tài khoản nào. Nhập mã thiết lập một lần
+        được in ở console máy chủ khi khởi động, rồi chọn tên đăng nhập và
+        mật khẩu cho quản trị viên đầu tiên.</p>
+      <form id="setup-form">
+        <label>Mã thiết lập
+          <input name="code" autocomplete="one-time-code" required
+            placeholder="Ví dụ: abcd1234-…">
+        </label>
+        <label>Tên đăng nhập
+          <input name="username" autocomplete="username" required
+            minlength="3" maxlength="32">
+          <span class="hint">3-32 ký tự chữ, số hoặc dấu . _ -</span>
+        </label>
+        <label>Mật khẩu
+          <input name="password" type="password" autocomplete="new-password"
+            required minlength="10" maxlength="128">
+          <span class="hint">Ít nhất 10 ký tự. Mật khẩu dài dễ nhớ tốt hơn mật khẩu ngắn khó nhớ.</span>
+        </label>
+        <button type="submit" class="primary">Tạo tài khoản quản trị</button>
+      </form>
     </div>
+  </div>
 
-    <div class="table-scroll" style="margin-top:16px">
-      <table>
-        <caption>Ứng dụng đang được ưu tiên thế nào <span class="badge demo">DEMO</span></caption>
-        <thead>
-          <tr><th scope="col">Ứng dụng</th><th scope="col">Trải nghiệm</th>
-              <th scope="col" class="num">Độ trễ (ms)</th>
-              <th scope="col" class="num">Mất gói (%)</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Thoại</td><td>Nghe rõ, ưu tiên cao nhất</td>
-              <td class="num">15,1</td><td class="num">0,0</td></tr>
-          <tr><td>Phần mềm nghiệp vụ</td><td>Ổn định, ưu tiên thứ hai</td>
-              <td class="num">28,4</td><td class="num">0,1</td></tr>
-          <tr><td>Lưu lượng thường</td><td>Đi đường còn trống</td>
-              <td class="num">61,7</td><td class="num">0,4</td></tr>
-        </tbody>
-      </table>
+  <!-- Màn đăng nhập -->
+  <div class="auth-box" id="login-view" hidden>
+    <div class="card">
+      <h2>Đăng nhập</h2>
+      <p class="lead">Đăng nhập để xem trạng thái chi nhánh. Tài khoản chỉ xem
+        không thay đổi được gì; quản trị viên quản lý tài khoản tại đây.</p>
+      <form id="login-form">
+        <label>Tên đăng nhập
+          <input name="username" autocomplete="username" required>
+        </label>
+        <label>Mật khẩu
+          <input name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button type="submit" class="primary">Đăng nhập</button>
+      </form>
     </div>
-  </section>
+  </div>
+
+  <!-- Bảng điều khiển sau đăng nhập -->
+  <div id="dashboard" hidden>
+    <section aria-labelledby="real-h">
+      <h2 id="real-h">Chi nhánh của bạn</h2>
+      <p class="lead">Trạng thái thật đọc từ sổ đăng ký của controller.
+        Số liệu kỹ thuật nằm ở cột phải, sau phần dễ hiểu.</p>
+      <div id="real-body">
+        <div class="empty"><strong>Đang tải…</strong>Đọc trạng thái từ controller.</div>
+      </div>
+    </section>
+
+    <section aria-labelledby="demo-h">
+      <h2 id="demo-h">Xem trước giao diện <span class="badge demo">DEMO</span></h2>
+      <p class="lead">Dữ liệu mẫu cố định để xem cách console trình bày khi đã có
+        chi nhánh. Đây là <strong>DEMO</strong>, không phải số đo trực tiếp và
+        không tự cập nhật.</p>
+
+      <div class="grid">
+        <div class="card">
+          <h3>Trụ sở chính <span class="badge demo">DEMO</span></h3>
+          <p><span class="badge ok">Thông suốt</span></p>
+          <p>Đang đi đường chính. Thoại và phần mềm nghiệp vụ ổn định.</p>
+          <p class="num">Độ trễ 18 ms · mất gói 0,0%</p>
+        </div>
+        <div class="card">
+          <h3>Chi nhánh A <span class="badge demo">DEMO</span></h3>
+          <p><span class="badge ok">Đã chuyển đường dự phòng</span></p>
+          <p>Đường chính suy thoái, hệ thống tự chuyển sang đường dự phòng.</p>
+          <p class="num">Độ trễ 42 ms · mất gói 0,2%</p>
+        </div>
+        <div class="card">
+          <h3>Chi nhánh B <span class="badge demo">DEMO</span></h3>
+          <p><span class="badge ok">Thông suốt</span></p>
+          <p>Đang đi đường chính, đường dự phòng sẵn sàng.</p>
+          <p class="num">Độ trễ 25 ms · mất gói 0,0%</p>
+        </div>
+      </div>
+
+      <div class="table-scroll" style="margin-top:16px">
+        <table>
+          <caption>Ứng dụng đang được ưu tiên thế nào <span class="badge demo">DEMO</span></caption>
+          <thead>
+            <tr><th scope="col">Ứng dụng</th><th scope="col">Trải nghiệm</th>
+                <th scope="col" class="num">Độ trễ (ms)</th>
+                <th scope="col" class="num">Mất gói (%)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Thoại</td><td>Nghe rõ, ưu tiên cao nhất</td>
+                <td class="num">15,1</td><td class="num">0,0</td></tr>
+            <tr><td>Phần mềm nghiệp vụ</td><td>Ổn định, ưu tiên thứ hai</td>
+                <td class="num">28,4</td><td class="num">0,1</td></tr>
+            <tr><td>Lưu lượng thường</td><td>Đi đường còn trống</td>
+                <td class="num">61,7</td><td class="num">0,4</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="admin-section" aria-labelledby="admin-h" hidden>
+      <h2 id="admin-h">Quản trị tài khoản</h2>
+      <p class="lead">Quản trị viên tạo tài khoản, đổi quyền và đặt lại mật
+        khẩu. Tài khoản chỉ xem đăng nhập để theo dõi trạng thái, không thay
+        đổi được gì.</p>
+      <div id="users-body"></div>
+
+      <div class="grid" style="margin-top:16px">
+        <div class="card">
+          <h3>Tạo tài khoản mới</h3>
+          <form id="create-user-form">
+            <label>Tên đăng nhập
+              <input name="username" required minlength="3" maxlength="32">
+            </label>
+            <label>Mật khẩu ban đầu
+              <input name="password" type="password" autocomplete="new-password"
+                required minlength="10" maxlength="128">
+              <span class="hint">Ít nhất 10 ký tự; người dùng nên đổi sau lần đăng nhập đầu.</span>
+            </label>
+            <label>Quyền
+              <select name="role">
+                <option value="viewer">Chỉ xem</option>
+                <option value="admin">Quản trị</option>
+              </select>
+            </label>
+            <button type="submit" class="primary">Tạo tài khoản</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Chỉnh một tài khoản</h3>
+          <form id="manage-user-form">
+            <label>Tài khoản
+              <select name="username" id="manage-username"></select>
+            </label>
+            <label>Quyền
+              <select name="role" id="manage-role">
+                <option value="viewer">Chỉ xem</option>
+                <option value="admin">Quản trị</option>
+              </select>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="primary">Lưu quyền</button>
+            </div>
+            <label>Mật khẩu mới (khi đặt lại)
+              <input name="new_password" type="password" autocomplete="new-password"
+                minlength="10" maxlength="128">
+              <span class="hint">Đặt lại mật khẩu sẽ đăng xuất tài khoản đó ở mọi nơi.</span>
+            </label>
+            <div class="form-actions">
+              <button type="button" id="reset-password">Đặt lại mật khẩu</button>
+              <button type="button" class="danger" id="delete-user">Xoá tài khoản</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="password-h">
+      <h2 id="password-h">Đổi mật khẩu của bạn</h2>
+      <p class="lead">Đổi mật khẩu xong, mọi phiên đăng nhập của bạn sẽ bị
+        đăng xuất và bạn cần đăng nhập lại bằng mật khẩu mới.</p>
+      <div class="card" style="max-width:440px">
+        <form id="password-form">
+          <label>Mật khẩu hiện tại
+            <input name="current_password" type="password"
+              autocomplete="current-password" required>
+          </label>
+          <label>Mật khẩu mới
+            <input name="new_password" type="password" autocomplete="new-password"
+              required minlength="10" maxlength="128">
+            <span class="hint">Ít nhất 10 ký tự.</span>
+          </label>
+          <button type="submit" class="primary">Đổi mật khẩu</button>
+        </form>
+      </div>
+    </section>
+  </div>
 
   <footer>
     <p>SDWANLITE <span id="version-footer">lab preview</span>. Số đo trong lab: chuyển đường khi một
@@ -204,18 +360,73 @@
     root.setAttribute("data-theme",dark?"light":"dark");
   });
 
+  var me=null;
+  var csrfValue="";
+
   function el(tag,text){
     var node=document.createElement(tag);
     if(text!==undefined){node.textContent=text;}
     return node;
   }
-  function render(data){
-    if(data&&data.version){
-      document.getElementById("version-badge").textContent=
-        data.version+" \u00b7 lab preview";
-      document.getElementById("version-footer").textContent=
-        data.version+" \u2014 lab preview";
+  function showAlert(message,ok){
+    var box=document.getElementById("alert");
+    box.textContent=message;
+    box.className=ok?"alert ok":"alert";
+    box.hidden=false;
+  }
+  function clearAlert(){document.getElementById("alert").hidden=true;}
+  function setVersion(version){
+    if(!version){return;}
+    document.getElementById("version-badge").textContent=version+" \u00b7 lab preview";
+    document.getElementById("version-footer").textContent=version+" \u2014 lab preview";
+  }
+  function roleLabel(role){return role==="admin"?"Quản trị":"Chỉ xem";}
+
+  function api(path,options){
+    options=options||{};
+    var headers={"Accept":"application/json"};
+    if(options.body!==undefined){
+      headers["Content-Type"]="application/json";
+      if(csrfValue){headers["X-CSRF-Token"]=csrfValue;}
     }
+    return fetch(path,{
+      method:options.method||"GET",
+      headers:headers,
+      body:options.body!==undefined?JSON.stringify(options.body):undefined
+    }).then(function(r){
+      return r.json().catch(function(){return {};}).then(function(data){
+        if(!r.ok){
+          var err=new Error(data.message||("Lỗi "+r.status));
+          err.status=r.status;err.data=data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function show(view){
+    document.getElementById("setup-view").hidden=view!=="setup";
+    document.getElementById("login-view").hidden=view!=="login";
+    document.getElementById("dashboard").hidden=view!=="dashboard";
+    var loggedIn=view==="dashboard";
+    document.getElementById("refresh").hidden=!loggedIn;
+    document.getElementById("logout").hidden=!loggedIn;
+    var chip=document.getElementById("user-chip");
+    chip.hidden=!loggedIn;
+    if(loggedIn&&me){
+      chip.textContent="";
+      chip.appendChild(el("span",me.username+" "));
+      var badge=el("span",roleLabel(me.role));
+      badge.className="badge role";
+      chip.appendChild(badge);
+    }
+    document.getElementById("admin-section").hidden=
+      !(loggedIn&&me&&me.role==="admin");
+  }
+
+  function renderStatus(data){
+    setVersion(data.version);
     var body=document.getElementById("real-body");
     body.textContent="";
     var edges=(data&&data.edges)||[];
@@ -264,23 +475,204 @@
     table.appendChild(tbody);scroll.appendChild(table);
     body.appendChild(scroll);
   }
-  function load(){
-    fetch("/api/status",{headers:{"Accept":"application/json"}})
-      .then(function(r){if(!r.ok){throw new Error("http "+r.status);}return r.json();})
-      .then(render)
-      .catch(function(){
-        var body=document.getElementById("real-body");
-        body.textContent="";
-        var empty=el("div");empty.className="empty";
-        empty.appendChild(el("strong","Chưa đọc được trạng thái thật"));
-        empty.appendChild(el("span",
-          "Console chưa nối được tới controller, nên không hiển thị số liệu nào " +
-          "thay thế. Phần DEMO bên dưới vẫn chỉ là dữ liệu mẫu."));
-        body.appendChild(empty);
-      });
+
+  function loadStatus(){
+    return api("/api/status").then(renderStatus).catch(function(err){
+      if(err.status===401){show("login");return;}
+      var body=document.getElementById("real-body");
+      body.textContent="";
+      var empty=el("div");empty.className="empty";
+      empty.appendChild(el("strong","Chưa đọc được trạng thái thật"));
+      empty.appendChild(el("span",
+        "Console chưa nối được tới controller, nên không hiển thị số liệu nào " +
+        "thay thế. Phần DEMO bên dưới vẫn chỉ là dữ liệu mẫu."));
+      body.appendChild(empty);
+    });
   }
-  document.getElementById("refresh").addEventListener("click",load);
-  load();
+
+  function renderUsers(users){
+    var body=document.getElementById("users-body");
+    body.textContent="";
+    var scroll=el("div");scroll.className="table-scroll";
+    var table=el("table");
+    table.className="users";
+    table.appendChild(el("caption","Tài khoản hiện có"));
+    var thead=el("thead");var hrow=el("tr");
+    ["Tên đăng nhập","Quyền"].forEach(function(h){
+      var th=el("th",h);th.scope="col";hrow.appendChild(th);
+    });
+    thead.appendChild(hrow);table.appendChild(thead);
+    var tbody=el("tbody");
+    users.forEach(function(u){
+      var row=el("tr");
+      row.appendChild(el("td",u.username));
+      var cell=el("td");
+      var badge=el("span",roleLabel(u.role));
+      badge.className="badge role";
+      cell.appendChild(badge);
+      row.appendChild(cell);
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);scroll.appendChild(table);
+    body.appendChild(scroll);
+
+    var select=document.getElementById("manage-username");
+    var previous=select.value;
+    select.textContent="";
+    users.forEach(function(u){
+      var option=el("option",u.username);
+      option.value=u.username;
+      option.dataset.role=u.role;
+      select.appendChild(option);
+    });
+    if(previous){select.value=previous;}
+    syncManageRole();
+  }
+  function syncManageRole(){
+    var select=document.getElementById("manage-username");
+    var option=select.options[select.selectedIndex];
+    if(option){
+      document.getElementById("manage-role").value=option.dataset.role;
+    }
+  }
+  function loadUsers(){
+    if(!me||me.role!=="admin"){return Promise.resolve();}
+    return api("/api/users").then(function(data){
+      renderUsers(data.users||[]);
+    }).catch(function(err){showAlert(err.message);});
+  }
+
+  function enterDashboard(data){
+    me={username:data.username,role:data.role};
+    csrfValue=data.csrf||"";
+    setVersion(data.version);
+    clearAlert();
+    show("dashboard");
+    loadStatus();
+    loadUsers();
+  }
+
+  function boot(){
+    api("/api/me").then(function(data){
+      setVersion(data.version);
+      if(data.setup_required){show("setup");return;}
+      enterDashboard(data);
+    }).catch(function(err){
+      if(err.data){setVersion(err.data.version);}
+      if(err.status===401){show("login");}
+      else{
+        show("login");
+        showAlert("Chưa nối được tới console. Vui lòng thử tải lại trang.");
+      }
+    });
+  }
+
+  function formData(form){
+    var data={};
+    new FormData(form).forEach(function(value,key){data[key]=value;});
+    return data;
+  }
+  function busy(form,on){
+    form.querySelectorAll("button").forEach(function(b){b.disabled=on;});
+  }
+
+  document.getElementById("setup-form").addEventListener("submit",function(ev){
+    ev.preventDefault();
+    var form=ev.target;busy(form,true);clearAlert();
+    api("/api/setup",{method:"POST",body:formData(form)})
+      .then(enterDashboard)
+      .catch(function(err){showAlert(err.message);})
+      .then(function(){busy(form,false);});
+  });
+  document.getElementById("login-form").addEventListener("submit",function(ev){
+    ev.preventDefault();
+    var form=ev.target;busy(form,true);clearAlert();
+    api("/api/login",{method:"POST",body:formData(form)})
+      .then(enterDashboard)
+      .catch(function(err){showAlert(err.message);})
+      .then(function(){busy(form,false);});
+  });
+  document.getElementById("logout").addEventListener("click",function(){
+    api("/api/logout",{method:"POST",body:{}})
+      .catch(function(){})
+      .then(function(){
+        me=null;csrfValue="";
+        show("login");
+        showAlert("Đã đăng xuất.",true);
+      });
+  });
+  document.getElementById("refresh").addEventListener("click",function(){
+    clearAlert();loadStatus();loadUsers();
+  });
+  document.getElementById("create-user-form").addEventListener("submit",function(ev){
+    ev.preventDefault();
+    var form=ev.target;busy(form,true);clearAlert();
+    api("/api/users",{method:"POST",body:formData(form)})
+      .then(function(){
+        form.reset();
+        showAlert("Đã tạo tài khoản.",true);
+        return loadUsers();
+      })
+      .catch(function(err){showAlert(err.message);})
+      .then(function(){busy(form,false);});
+  });
+  document.getElementById("manage-username").addEventListener("change",syncManageRole);
+  document.getElementById("manage-user-form").addEventListener("submit",function(ev){
+    ev.preventDefault();
+    var form=ev.target;busy(form,true);clearAlert();
+    var data=formData(form);
+    api("/api/users/role",{method:"POST",body:{username:data.username,role:data.role}})
+      .then(function(){
+        showAlert("Đã lưu quyền tài khoản.",true);
+        return loadUsers();
+      })
+      .catch(function(err){showAlert(err.message);})
+      .then(function(){busy(form,false);});
+  });
+  document.getElementById("reset-password").addEventListener("click",function(){
+    var form=document.getElementById("manage-user-form");
+    var data=formData(form);
+    if(!data.new_password||data.new_password.length<10){
+      showAlert("Mật khẩu mới cần ít nhất 10 ký tự.");
+      return;
+    }
+    clearAlert();
+    api("/api/users/password",{method:"POST",
+      body:{username:data.username,new_password:data.new_password}})
+      .then(function(){
+        form.querySelector("[name=new_password]").value="";
+        showAlert("Đã đặt lại mật khẩu. Tài khoản đó đã bị đăng xuất ở mọi nơi.",true);
+      })
+      .catch(function(err){showAlert(err.message);});
+  });
+  document.getElementById("delete-user").addEventListener("click",function(){
+    var username=document.getElementById("manage-username").value;
+    if(!window.confirm("Xoá tài khoản "+username+"? Người này sẽ không đăng nhập được nữa.")){
+      return;
+    }
+    clearAlert();
+    api("/api/users/delete",{method:"POST",body:{username:username}})
+      .then(function(){
+        showAlert("Đã xoá tài khoản.",true);
+        return loadUsers();
+      })
+      .catch(function(err){showAlert(err.message);});
+  });
+  document.getElementById("password-form").addEventListener("submit",function(ev){
+    ev.preventDefault();
+    var form=ev.target;busy(form,true);clearAlert();
+    api("/api/password",{method:"POST",body:formData(form)})
+      .then(function(){
+        me=null;csrfValue="";
+        form.reset();
+        show("login");
+        showAlert("Đã đổi mật khẩu. Vui lòng đăng nhập lại bằng mật khẩu mới.",true);
+      })
+      .catch(function(err){showAlert(err.message);})
+      .then(function(){busy(form,false);});
+  });
+
+  boot();
 })();
 </script>
 </body>

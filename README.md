@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.1.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.2.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.1.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.2.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -60,10 +60,11 @@ phần đời thường.
 - **Cấu hình ký số + tự rollback** — cấu hình phát xuống chi nhánh được ký
   số; nếu kiểm tra sức khoẻ sau khi áp thất bại, thiết bị tự quay về bản
   cấu hình trước.
-- **Console chỉ đọc** — trạng thái chi nhánh/thiết bị thật bằng tiếng đời
-  thường trước, kỹ thuật sau; đường/ứng dụng là DEMO xem trước (dữ liệu mẫu
-  tĩnh, luôn gắn nhãn DEMO), chưa có site thật thì ghi rõ chưa có, không giả
-  lập số liệu trực tiếp.
+- **Console có đăng nhập/phân quyền** — trạng thái chi nhánh/thiết bị thật
+  bằng tiếng đời thường trước, kỹ thuật sau; đường/ứng dụng là DEMO xem
+  trước (dữ liệu mẫu tĩnh, luôn gắn nhãn DEMO), chưa có site thật thì ghi rõ
+  chưa có, không giả lập số liệu trực tiếp. Tài khoản quản trị xem và quản
+  lý tài khoản, tài khoản chỉ xem không thay đổi được gì.
 
 Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUREMENTS.md).
 
@@ -77,8 +78,13 @@ Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUR
 - **Khoá riêng ở lại thiết bị chi nhánh** — controller chỉ giữ khoá công khai.
 - **Cấu hình ký Ed25519, chống hạ cấp** — gói cấu hình sai chữ ký, sai người
   nhận hoặc phiên bản cũ phát lại đều bị từ chối, kể cả sau khi đã rollback.
-- **Console chưa có đăng nhập/phân quyền** — chỉ đọc, chỉ dùng trong lab
-  hoặc localhost, không mở ra mạng thật. Xem [docs/SECURITY.md](docs/SECURITY.md).
+- **Console đăng nhập/phân quyền** — mật khẩu băm Argon2id, phiên đăng
+  nhập bằng cookie HttpOnly + SameSite=Strict, thao tác ghi cần CSRF token,
+  khoá tạm khi dò mật khẩu, audit log đăng nhập/quản trị. Admin đầu tiên tạo
+  bằng mã thiết lập một lần in ở console máy chủ, không có mật khẩu mặc
+  định. Console vẫn là HTTP trên localhost cho lab, chưa có TLS tích hợp:
+  muốn mở ra mạng phải đặt sau reverse proxy TLS, không mở thẳng ra
+  Internet. Xem [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Dùng thử nhanh (lab)
 
@@ -92,7 +98,9 @@ cargo build --workspace
 # 2. Chạy controller (in vân tay chứng chỉ để ghim ở thiết bị chi nhánh)
 ./target/debug/sdwan-controller 127.0.0.1:51822 controller-registry.tsv
 
-# 3. Mở console lab chỉ đọc ở terminal khác, rồi vào http://127.0.0.1:51823/
+# 3. Mở console lab ở terminal khác, rồi vào http://127.0.0.1:51823/
+#    Lần đầu chưa có tài khoản, console máy chủ in mã thiết lập một lần;
+#    nhập mã đó trên web để tạo tài khoản quản trị đầu tiên.
 ./target/debug/sdwan-controller console controller-registry.tsv 127.0.0.1:51823
 
 # 4. Kiểm chứng toàn bộ (9 bước: định dạng, clippy, test, quét secret,
@@ -104,19 +112,16 @@ bash scripts/verify.sh
 kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cuối của
 `verify.sh`). Logo và ý nghĩa của nó: [assets/README.md](assets/README.md).
 
-
-thật**: bản 0.1.0 hiện chỉ là lab preview, chưa pilot mạng chi nhánh thật,
-lộ trình đánh dấu kèm bằng chứng test/lab.
-
-|---|---|---|
-
-
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.1.0):** đo và chọn đường chống dao động, controller
-   TLS/mTLS + mã một lần, cấu hình ký số + rollback, console chỉ đọc.
+1. **Đã có trong lab (0.2.0):** đo và chọn đường chống dao động, controller
+   TLS/mTLS + mã một lần, cấu hình ký số + rollback, console đăng
+   nhập/phân quyền admin/chỉ xem + audit log.
 2. **Tiếp theo:** pilot một chi nhánh thật — chỉ khi được phê duyệt riêng,
-   có kế hoạch rollback và kiểm thử bảo mật đạt.
+   có kế hoạch rollback, áp overlay lên interface thật được chứng minh và
+   kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện vẫn
+   bị chặn (BLOCK) chờ các điều kiện đó.
+3. **Sau pilot:** mở rộng theo số đo thật.
 
 Chi tiết kèm bằng chứng từng mục: [docs/ROADMAP.md](docs/ROADMAP.md).
 Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).
@@ -125,5 +130,6 @@ Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).
 
 - `crates/core` — mô hình đường truyền, chấm điểm chất lượng, chọn đường
 - `crates/edge` — agent tại chi nhánh: đo đường, đăng ký, sinh cấu hình overlay
-- `crates/controller` — bộ điều phối trung tâm và console lab chỉ đọc
+- `crates/controller` — bộ điều phối trung tâm và console lab có đăng nhập
 - `assets/` — logo và favicon tự vẽ
+- `docs/` — kiến trúc, số đo lab, lộ trình, bảo mật
