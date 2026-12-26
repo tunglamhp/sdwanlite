@@ -264,3 +264,25 @@ failover vẫn do giàn lab cập nhật netlink trên peer đã render, chưa
 phải controller cấp lại cấu hình; chưa chứng minh thiết bị/interface
 chi nhánh thật, NAT traversal Internet thật, nhiều edge chung một site.
 Pilot mạng thật vẫn BLOCK.
+
+## Cảnh báo chủ động + advisory + ARM (0.6.0, 2026-12-26, máy vận hành)
+
+- Test: 68/68 (controller 30 + core 34 + edge 4), lab đầu-cuối PASS,
+  pentest lab hệ thống 34/34 + console 23/23.
+- cargo audit 0.23.0: trước vá 1 lỗ hổng RUSTSEC-2026-0620
+  (curve25519-dalek 4.1.3); sau nâng ed25519/x25519-dalek 3.0.0 +
+  curve25519-dalek 5.1.0: 0 lỗ hổng/75 dependency.
+- Dung lượng release+strip cuối đợt: edge 1.547.192 B (ngân sách
+  1.560.000 B), controller 1.656.624 B (ngân sách 1.665.000 B), ngân
+  sách không nới. Đường tới số này: opt-level "s" controller
+  1.664.680 B (chỉ còn 320 B biên), sha2 0.11 hợp nhất làm controller
+  1.671.912 B vượt ngân sách nên loại; opt-level "z" nhỏ hơn ở cây này
+  nên đổi profile.
+- ARM: sdwan-core cross-build aarch64-unknown-linux-musl tại máy vận
+  hành đạt, rlib 633.076 B. Edge/controller aarch64-musl tại máy chặn
+  ở thiếu `aarch64-linux-musl-gcc` cho thư viện C của ring; CI thêm job
+  cross-build aarch64-unknown-linux-gnu + đo dung lượng. Chưa chạy trên
+  thiết bị ARM thật, chưa đo hiệu năng ARM.
+- Console: cảnh báo thấy ngay 0 click sau đăng nhập, tự cập nhật 30
+  giây, focus vào tiêu đề "Cần chú ý"; ảnh 8 tấm desktop 1280px/điện
+  thoại 390px sáng/tối, không tràn ngang, mục tiêu chạm <44px: 0.

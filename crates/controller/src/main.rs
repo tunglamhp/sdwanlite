@@ -8,6 +8,11 @@
 //!   lưu dạng băm SHA-256 và bị tiêu huỷ ngay sau lần dùng đúng đầu tiên.
 //! - `PEERS <site> <edge>` (edge đã đăng ký) -> các dòng PEER, kết thúc `END`
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
+//! - `REPORT <site> <edge> <rtt_ms> <loss_x10>` (mTLS như PEERS) -> `OK
+//!   reported`: edge báo số đo đường gần nhất (độ trễ mili-giây, mất gói
+//!   phần trăm nhân 10) để console cảnh báo chủ động; số ngoài trần bị
+//!   từ chối. Lần liên lạc xác thực gần nhất (ENROLL/PEERS/CONFIG/REPORT)
+//!   ghi ở `<store>.seen.tsv` quyền 0600.
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + mạng site (dòng SITE:
 //!   LAN/MTU/DNS từng site, khi đã khai) + peer, dòng SIGNATURE, END.
@@ -181,6 +186,136 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Một dòng lần liên lạc gần nhất của edge: site, edge, thời điểm unix,
+/// độ trễ mili-giây và mất gói (% nhân 10) do edge tự báo qua REPORT;
+/// `-` khi chưa báo số đo. File `<store>.seen.tsv` quyền 0600, ghi nguyên
+/// tử dưới cùng khoá file với sổ đăng ký (người gọi đã giữ khoá).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeenEntry {
+    unix: u64,
+    rtt_ms: Option<u32>,
+    loss_x10: Option<u32>,
+}
+
+const SEEN_MAX_ENTRIES: usize = 4096;
+/// Quá 5 phút không liên lạc xác thực = mất kết nối trên console.
+const SEEN_LOST_AFTER_S: u64 = 300;
+/// Ngưỡng suy thoái trùng lớp realtime của POLICY: trễ >= 150 ms hoặc
+/// mất gói >= 2,0% (20 phần mười phần trăm).
+const DEGRADED_RTT_MS: u32 = 150;
+const DEGRADED_LOSS_X10: u32 = 20;
+
+fn seen_path(store: &str) -> String {
+    format!("{store}.seen.tsv")
+}
+
+fn parse_seen(text: &str) -> Result<BTreeMap<(String, String), SeenEntry>, String> {
+    let mut map = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let bad = || format!("seen line {} invalid", i + 1);
+        if f.len() != 5 || !valid_name(f[0]) || !valid_name(f[1]) {
+            return Err(bad());
+        }
+        let unix: u64 = f[2].parse().map_err(|_| bad())?;
+        let num = |v: &str, max: u32| -> Result<Option<u32>, String> {
+            if v == "-" {
+                return Ok(None);
+            }
+            let n: u32 = v.parse().map_err(|_| bad())?;
+            if n > max || v != n.to_string() {
+                return Err(bad());
+            }
+            Ok(Some(n))
+        };
+        let entry = SeenEntry {
+            unix,
+            rtt_ms: num(f[3], 10_000)?,
+            loss_x10: num(f[4], 1_000)?,
+        };
+        if map
+            .insert((f[0].to_string(), f[1].to_string()), entry)
+            .is_some()
+        {
+            return Err(bad());
+        }
+        if map.len() > SEEN_MAX_ENTRIES {
+            return Err(bad());
+        }
+    }
+    Ok(map)
+}
+
+/// Ghi lần liên lạc xác thực. Người gọi PHẢI đang giữ khoá file của sổ
+/// (store_lock) để hai tiến trình không ghi đè nhau. Lỗi ghi seen không
+/// chặn lệnh chính (PEERS/CONFIG/ENROLL vẫn thành công) nhưng REPORT thì
+/// báo lỗi rõ vì đó là toàn bộ mục đích của lệnh.
+fn record_seen(
+    store: &str,
+    site: &str,
+    edge: &str,
+    metrics: Option<(u32, u32)>,
+) -> std::io::Result<()> {
+    let path = seen_path(store);
+    let mut map = match read_bounded_file(&path, 1024 * 1024) {
+        // File seen hỏng: bắt đầu lại từ trống (tự lành), console báo
+        // chưa rõ cho tới lần liên lạc xác thực tiếp theo, không bịa số.
+        Ok(bytes) => parse_seen(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e),
+    };
+    if map.len() >= SEEN_MAX_ENTRIES && !map.contains_key(&(site.to_string(), edge.to_string())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "seen-full",
+        ));
+    }
+    let prev = map.get(&(site.to_string(), edge.to_string()));
+    let (rtt_ms, loss_x10) = match metrics {
+        Some((r, l)) => (Some(r), Some(l)),
+        None => (prev.and_then(|e| e.rtt_ms), prev.and_then(|e| e.loss_x10)),
+    };
+    map.insert(
+        (site.to_string(), edge.to_string()),
+        SeenEntry {
+            unix: now_unix(),
+            rtt_ms,
+            loss_x10,
+        },
+    );
+    let mut out = String::new();
+    for ((site, edge), e) in &map {
+        out.push_str(&format!(
+            "{site}\t{edge}\t{}\t{}\t{}\n",
+            e.unix,
+            e.rtt_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            e.loss_x10
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into())
+        ));
+    }
+    write_atomic_secret(&path, out.as_bytes())
+}
+
+/// Trạng thái cảnh báo suy từ lần liên lạc gần nhất, tại thời điểm `now`.
+fn seen_state(entry: Option<&SeenEntry>, now: u64) -> (&'static str, Option<u64>) {
+    let Some(e) = entry else {
+        return ("unknown", None);
+    };
+    let age = now.saturating_sub(e.unix);
+    if age > SEEN_LOST_AFTER_S {
+        return ("lost", Some(age));
+    }
+    let degraded = e.rtt_ms.is_some_and(|r| r >= DEGRADED_RTT_MS)
+        || e.loss_x10.is_some_and(|l| l >= DEGRADED_LOSS_X10);
+    (if degraded { "degraded" } else { "ok" }, Some(age))
 }
 
 /// So sánh hằng-thời-gian cho băm mã đăng ký.
@@ -729,6 +864,7 @@ fn handle(
                         if !known {
                             "ERR not-authenticated\n".to_string()
                         } else {
+                            let _ = record_seen(&reg.store_path.clone(), site, edge, None);
                             let mut out = String::new();
                             for rec in reg.edges.values() {
                                 out.push_str(&format!(
@@ -752,6 +888,9 @@ fn handle(
             }
             ["CONFIG", site, edge] => {
                 config_reply(&registry, site, edge, &peer_fingerprint, &signing_seed.0)
+            }
+            ["REPORT", site, edge, rtt, loss] => {
+                report_reply(&registry, site, edge, rtt, loss, &peer_fingerprint)
             }
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
@@ -1113,6 +1252,7 @@ fn config_reply(
         let _ = reload_locked(&mut reg);
         return "ERR storage\n".to_string();
     }
+    let _ = record_seen(&reg.store_path.clone(), site, edge, None);
     let mut lines = vec![
         "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01".to_string(),
         "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02".to_string(),
@@ -1149,6 +1289,51 @@ fn config_reply(
     }
     out.push_str(&format!("SIGNATURE {signature}\nEND\n"));
     out
+}
+
+fn report_reply(
+    registry: &Arc<Mutex<Registry>>,
+    site: &str,
+    edge: &str,
+    rtt: &str,
+    loss: &str,
+    peer_fingerprint: &Option<String>,
+) -> String {
+    // Số đo phải dạng chuẩn trong trần; dạng lạ bị từ chối trước khi chạm sổ.
+    let parse = |v: &str, max: u32| -> Option<u32> {
+        let n: u32 = v.parse().ok()?;
+        (n <= max && v == n.to_string()).then_some(n)
+    };
+    let (Some(rtt_ms), Some(loss_x10)) = (parse(rtt, 10_000), parse(loss, 1_000)) else {
+        return "ERR invalid-metrics\n".to_string();
+    };
+    let Some(mut reg) = lock_mutex(registry) else {
+        return "ERR storage\n".to_string();
+    };
+    let _lock = match store_lock(&reg.store_path.clone()) {
+        Ok(lock) => lock,
+        Err(_) => return "ERR storage\n".to_string(),
+    };
+    if !reload_locked(&mut reg) {
+        return "ERR storage\n".to_string();
+    }
+    let known = reg
+        .edges
+        .get(&(site.to_string(), edge.to_string()))
+        .map(|rec| rec.cert_fingerprint.is_some() && &rec.cert_fingerprint == peer_fingerprint)
+        .unwrap_or(false);
+    if !known {
+        return "ERR not-authenticated\n".to_string();
+    }
+    match record_seen(
+        &reg.store_path.clone(),
+        site,
+        edge,
+        Some((rtt_ms, loss_x10)),
+    ) {
+        Ok(()) => "OK reported\n".to_string(),
+        Err(_) => "ERR storage\n".to_string(),
+    }
 }
 
 fn enroll_reply(
@@ -1222,6 +1407,7 @@ fn enroll_reply(
             reg.consume_code(site, edge, code);
             match reg.save() {
                 Ok(()) => {
+                    let _ = record_seen(&reg.store_path.clone(), site, edge, None);
                     reg.enroll_failures.remove(&failure_key);
                     let store_path = reg.store_path.clone();
                     drop(reg);
@@ -1511,11 +1697,20 @@ fn json_escape(text: &str) -> String {
 /// JSON trạng thái từ nội dung sổ đăng ký. Chỉ xuất site/edge/địa chỉ
 /// overlay và phiên bản cấu hình — không khoá công khai, không vân tay chứng
 /// chỉ, không mã đăng ký (kể cả dạng băm). Sổ chưa có (None) = chưa site thật.
-fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
+fn console_status_json(
+    store_text: Option<&str>,
+    seen_text: Option<&str>,
+    now: u64,
+) -> Result<String, String> {
     // Dùng chung phân tích + validate ngữ nghĩa của sổ đăng ký: sổ hỏng
     // hoặc chứa giá trị không chuẩn thì báo lỗi, không xuất ra console.
-    // Chỉ xuất site/edge/địa chỉ overlay và phiên bản cấu hình — không
-    // khoá công khai, vân tay, endpoint hay mã đăng ký (kể cả dạng băm).
+    // Chỉ xuất site/edge/địa chỉ overlay, phiên bản cấu hình và trạng thái
+    // cảnh báo (ok/degraded/lost/unknown + tuổi liên lạc + số đo edge tự
+    // báo) — không khoá công khai, vân tay, endpoint hay mã đăng ký.
+    // File seen hỏng thì coi như chưa rõ trạng thái, không bịa số.
+    let seen = seen_text
+        .and_then(|t| parse_seen(t).ok())
+        .unwrap_or_default();
     let (edges, config_version) = match store_text {
         None => (Vec::new(), 0),
         Some(text) => {
@@ -1524,11 +1719,19 @@ fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
                 .edges
                 .values()
                 .map(|rec| {
+                    let entry = seen.get(&(rec.site.clone(), rec.edge.clone()));
+                    let (state, age) = seen_state(entry, now);
+                    let num = |v: Option<u32>| {
+                        v.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
+                    };
                     format!(
-                        "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\"}}",
+                        "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\",\"state\":\"{state}\",\"last_seen_age_s\":{},\"rtt_ms\":{},\"loss_x10\":{}}}",
                         json_escape(&rec.site),
                         json_escape(&rec.edge),
-                        json_escape(&rec.overlay_ip)
+                        json_escape(&rec.overlay_ip),
+                        age.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+                        num(entry.and_then(|e| e.rtt_ms)),
+                        num(entry.and_then(|e| e.loss_x10))
                     )
                 })
                 .collect::<Vec<_>>();
@@ -2105,7 +2308,8 @@ fn console_dispatch(
                     )
                 }
             };
-            match console_status_json(store_text.as_deref()) {
+            let seen_text = std::fs::read_to_string(seen_path(&ctx.store)).ok();
+            match console_status_json(store_text.as_deref(), seen_text.as_deref(), now_unix()) {
                 Ok(json) => json_reply(200, json),
                 Err(_) => error_reply(
                     500,
@@ -3167,7 +3371,7 @@ mod tests {
 
     #[test]
     fn console_status_empty_registry_is_honest() {
-        let json = console_status_json(None).unwrap();
+        let json = console_status_json(None, None, 1_000).unwrap();
         assert!(json.contains("\"edges\":[]"), "{json}");
         assert!(json.contains("\"config_version\":0"), "{json}");
     }
@@ -3180,7 +3384,7 @@ mod tests {
             "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\t{fingerprint}\n#codes\nhub\tedge-2\t{code_hash}\t9999999999\n#config-version\n7\n"
         );
         let store = store.as_str();
-        let json = console_status_json(Some(store)).unwrap();
+        let json = console_status_json(Some(store), None, 1_000).unwrap();
         assert!(json.contains("\"site\":\"hub\""), "{json}");
         assert!(json.contains("\"overlay_ip\":\"10.77.0.1\""), "{json}");
         assert!(json.contains("\"config_version\":7"), "{json}");
@@ -3188,6 +3392,59 @@ mod tests {
         assert!(!json.contains(&code_hash), "băm mã bị lộ: {json}");
         assert!(!json.contains(&fingerprint), "vân tay bị lộ: {json}");
         assert!(!json.contains("203.0.113.10"), "endpoint bị lộ: {json}");
+    }
+
+    #[test]
+    fn seen_state_thresholds_and_status_json_alerts() {
+        let now = 10_000u64;
+        assert_eq!(seen_state(None, now), ("unknown", None));
+        let ok = SeenEntry {
+            unix: now - 10,
+            rtt_ms: Some(40),
+            loss_x10: Some(2),
+        };
+        assert_eq!(seen_state(Some(&ok), now), ("ok", Some(10)));
+        let slow = SeenEntry {
+            unix: now - 10,
+            rtt_ms: Some(150),
+            loss_x10: Some(0),
+        };
+        assert_eq!(seen_state(Some(&slow), now).0, "degraded");
+        let lossy = SeenEntry {
+            unix: now - 10,
+            rtt_ms: Some(40),
+            loss_x10: Some(20),
+        };
+        assert_eq!(seen_state(Some(&lossy), now).0, "degraded");
+        let stale = SeenEntry {
+            unix: now - 301,
+            rtt_ms: Some(40),
+            loss_x10: Some(0),
+        };
+        assert_eq!(seen_state(Some(&stale), now), ("lost", Some(301)));
+        // Đồng hồ lệch (seen ở tương lai) không thành mất kết nối.
+        let future = SeenEntry {
+            unix: now + 60,
+            rtt_ms: None,
+            loss_x10: None,
+        };
+        assert_eq!(seen_state(Some(&future), now), ("ok", Some(0)));
+        // Parse seen: dạng chuẩn nhận, dạng lạ/trùng/vượt trần từ chối.
+        assert!(parse_seen("hub\tedge-1\t9990\t40\t2\n").is_ok());
+        assert!(parse_seen("hub\tedge-1\t9990\t-\t-\n").is_ok());
+        assert!(parse_seen("hub\tedge-1\t9990\t040\t2\n").is_err());
+        assert!(parse_seen("hub\tedge-1\t9990\t10001\t2\n").is_err());
+        assert!(parse_seen("hub\tedge-1\t9990\t40\t1001\n").is_err());
+        assert!(parse_seen("hub\tedge-1\t9990\t40\t2\nhub\tedge-1\t9991\t40\t2\n").is_err());
+        // JSON trạng thái mang cảnh báo, file seen hỏng -> unknown, không bịa.
+        let store = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#codes\n#config-version\n3\n";
+        let json =
+            console_status_json(Some(store), Some("hub\tedge-1\t9990\t200\t5\n"), now).unwrap();
+        assert!(json.contains("\"state\":\"degraded\""), "{json}");
+        assert!(json.contains("\"rtt_ms\":200"), "{json}");
+        let json = console_status_json(Some(store), Some("hong\n"), now).unwrap();
+        assert!(json.contains("\"state\":\"unknown\""), "{json}");
+        assert!(json.contains("\"last_seen_age_s\":null"), "{json}");
     }
 
     #[test]
@@ -3210,6 +3467,10 @@ mod tests {
             "aria-pressed",
             "aria-describedby",
             "tabindex",
+            "Cần chú ý",
+            "Mất kết nối",
+            "Đường đang chậm",
+            "aria-live=\"assertive\"",
         ] {
             assert!(html.contains(token), "console thiếu trợ năng: {token}");
         }

@@ -52,6 +52,25 @@ if $EDGE wg-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/fa
   echo "FAIL: giả mạo PEERS không bị chặn" >&2
   exit 1
 fi
+# --- Cảnh báo chủ động: REPORT số đo + lần liên lạc xác thực ---
+OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 40 2)"
+test "$OUT" = "OK reported"
+OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" branch-a edge-2 "$TMP/br.cert" "$TMP/br.key" 220 5)"
+test "$OUT" = "OK reported"
+test "$(stat -c %a "$STORE.seen.tsv")" = 600
+grep -qP '^branch-a\tedge-2\t[0-9]+\t220\t5$' "$STORE.seen.tsv"
+# Số đo ngoài trần/dạng lạ bị từ chối ở edge, thoát khác 0.
+if $EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 10001 0 >/dev/null 2>&1; then
+  echo "FAIL: report rtt vượt trần vẫn thoát 0" >&2; exit 1
+fi
+if $EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 040 0 >/dev/null 2>&1; then
+  echo "FAIL: report rtt dạng lạ vẫn thoát 0" >&2; exit 1
+fi
+# Giả mạo danh tính báo số đo cho hub bị chặn.
+if $EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/fake.cert" "$TMP/fake.key" 10 0 >/dev/null 2>&1; then
+  echo "FAIL: giả mạo REPORT không bị chặn" >&2; exit 1
+fi
+
 # Khởi động lại controller: sổ bền, mã chờ còn dùng được, enroll đồng thời.
 CODE3="$(./target/debug/sdwan-controller issue-code "$STORE" branch-b edge-3)"
 CODE4="$(./target/debug/sdwan-controller issue-code "$STORE" branch-c edge-4)"
@@ -458,6 +477,31 @@ assert status == 200, f"status sau đăng nhập trả {status}"
 sites = {e["site"] for e in data["edges"]}
 assert {"hub", "branch-a"} <= sites, f"api/status thiếu site: {sites}"
 assert "AAAAAAAA" not in raw and "$argon2" not in raw, "status lộ khoá/băm"
+# Cảnh báo chủ động từ số đo thật: hub thông suốt, branch-a suy thoái.
+states = {e["site"]: e["state"] for e in data["edges"]}
+assert states.get("hub") == "ok", f"hub phải ok: {states}"
+assert states.get("branch-a") == "degraded", f"branch-a phải degraded: {states}"
+br = [e for e in data["edges"] if e["site"] == "branch-a"][0]
+assert br["rtt_ms"] == 220 and br["loss_x10"] == 5, br
+# Mất kết nối: lùi thời điểm liên lạc của branch-b quá 5 phút trong file
+# seen (giả lập lab), API phải báo lost; file seen hỏng -> unknown.
+import os, time
+seen_path = os.environ["STORE"] + ".seen.tsv"
+lines = open(seen_path).read().splitlines()
+out = []
+for ln in lines:
+    f = ln.split("\t")
+    if f[0] == "branch-b":
+        f[2] = str(int(time.time()) - 301)
+    out.append("\t".join(f))
+open(seen_path, "w").write("\n".join(out) + "\n")
+status, _, raw, data = req("GET", "/api/status", cookie=admin_cookie)
+states = {e["site"]: e["state"] for e in data["edges"]}
+assert states.get("branch-b") == "lost", f"branch-b phải lost: {states}"
+open(seen_path, "w").write("hong\n")
+status, _, raw, data = req("GET", "/api/status", cookie=admin_cookie)
+states = {e["site"]: e["state"] for e in data["edges"]}
+assert states.get("hub") == "unknown", f"seen hỏng phải unknown: {states}"
 status, _, raw, data = req("GET", "/api/users", cookie=admin_cookie)
 assert status == 200 and [u["username"] for u in data["users"]] == ["admin"], raw
 assert "$argon2" not in raw and "password" not in raw, "users lộ băm/mật khẩu"

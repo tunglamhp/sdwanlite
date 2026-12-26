@@ -3,6 +3,42 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.6.0] — lab preview (2026-12-26)
+
+Đợt cảnh báo chủ động + rà advisory + chuẩn bị pentest độc lập, vẫn bản
+lab, pilot mạng thật vẫn BLOCK.
+
+- Cảnh báo chủ động trên console: mục "Cần chú ý" hiện ngay khi đăng
+  nhập, không cần bấm; trang tự cập nhật mỗi 30 giây, trình đọc màn hình
+  chỉ đọc khi cảnh báo thay đổi (aria-live assertive riêng, vùng polite
+  cũ giữ nguyên). Trạng thái từng chi nhánh suy từ lần liên lạc xác thực
+  gần nhất (ENROLL/PEERS/CONFIG/REPORT ghi `<store>.seen.tsv` 0600) và số
+  đo đường edge tự báo qua lệnh mới `sdwan-edge report` (mTLS như PEERS,
+  số ngoài trần bị từ chối): thông suốt / đường đang chậm (trễ >= 150
+  mili-giây hoặc mất gói >= 2%) / mất kết nối (quá 5 phút không liên lạc)
+  / chưa rõ. File seen hỏng thì báo chưa rõ, không bịa số. Dữ liệu mẫu
+  vẫn tách nhãn riêng. Bằng chứng: test controller (ngưỡng trạng thái,
+  parse seen, JSON cảnh báo), lab-test (REPORT thật, giả mạo bị chặn,
+  suy thoái/mất kết nối/chưa rõ qua API), pentest lab, ảnh chụp
+  docs/screenshots/ 8 ảnh desktop/điện thoại sáng/tối, sổ lệch
+  docs/UI-LEDGER.md mục 25-27.
+- Rà advisory dependency chạy thật: `cargo audit` 0.23.0 trên máy vận
+  hành bắt 1 lỗ hổng curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, backend
+  AVX-512); nâng ed25519-dalek/x25519-dalek 2.x lên 3.0.0,
+  curve25519-dalek 5.1.0, chạy lại sạch 0 lỗ hổng/75 dependency. CI thêm
+  job rà advisory RustSec mỗi PR/push và job cross-build ARM64
+  (aarch64-unknown-linux-gnu) đo dung lượng. SBOM sinh lại 75 package.
+  Trên máy vận hành, lõi sdwan-core cross-build aarch64-musl được
+  (rlib 633.076 B); edge/controller ARM chưa build tại máy vì thiếu
+  trình biên dịch C cho ARM, chưa chạy trên thiết bị ARM thật.
+- Chuẩn bị pentest độc lập + pháp lý dữ liệu: gói phạm vi/RoE/tiêu chí
+  BLOCK/retest và checklist DPIA đã soạn ở phạm vi riêng tư; chưa chạy
+  pentest ngoài, chưa pilot thật.
+- Dung lượng: thư viện ký số mới làm controller vượt ngân sách ở
+  opt-level "s"; đo lại thấy "z" nhỏ hơn ở cây này nên đổi profile,
+  ngân sách giữ nguyên (edge tối đa 1.560.000 B, controller tối đa
+  1.665.000 B). Số đo cuối ghi ở docs/LAB-MEASUREMENTS.md.
+
 ## [0.5.0] — lab preview (2026-12-26)
 
 Đợt tích hợp mạng site vào controller/edge thật, vẫn là bản lab, chưa

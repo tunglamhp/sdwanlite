@@ -7,4 +7,4 @@ license.workspace = true
 [dependencies]
 # Chỉ ký/xác minh từ byte khoá; không cần feature std của thư viện.
 # zeroize: SigningKey tự xoá khoá riêng khỏi bộ nhớ khi drop.
-ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }

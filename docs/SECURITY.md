@@ -114,9 +114,18 @@
   chối. Mutex poison fail-closed. Khoá identity/TLS tạo 0600 ngay từ
   đầu. Tmp ghi nguyên tử duy nhất và dọn khi lỗi.
 - Dependency: SBOM sinh từ Cargo.lock ở docs/SBOM.md, verify kiểm lệch.
-  `cargo audit` chưa chạy được vì công cụ không có sẵn trên máy lab
-  (kiểm tra 2026-12-26); chưa rà được không đồng nghĩa không có CVE.
-  rustls trong lock là 0.23.49, rustls-webpki 0.103.17.
+  `cargo audit` 0.23.0 đã chạy trên máy vận hành 2026-12-26 (0.6.0):
+  bắt curve25519-dalek 4.1.3 RUSTSEC-2026-0620 (AVX-512), đã nâng
+  ed25519-dalek/x25519-dalek 3.0.0 + curve25519-dalek 5.1.0, rà lại
+  sạch 0 lỗ hổng/75 dependency; CI rà advisory RustSec mỗi PR/push.
+  Sạch chỉ đúng lúc rà, không phải cam kết vĩnh viễn. rustls 0.23.49,
+  rustls-webpki 0.103.17.
+- Cảnh báo chủ động (lab): lần liên lạc xác thực + số đo REPORT lưu
+  `<store>.seen.tsv` 0600 dưới khoá file sổ; REPORT bắt buộc mTLS đúng
+  danh tính đã đăng ký, số đo dạng chuẩn trong trần (trễ 0..=10000
+  mili-giây, mất gói 0..=100%), giả mạo/ngoài trần bị chặn (pentest
+  lab). Console chỉ xuất trạng thái/tuổi liên lạc/số đo, không endpoint/
+  khoá/vân tay. Số đo là edge tự báo, chưa phải đo độc lập từ controller.
 - Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
   `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
   mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc

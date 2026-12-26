@@ -41,3 +41,21 @@ Chưa kiểm: trình duyệt trên điện thoại thật, trình đọc màn h�
 người dùng cuối, người dùng thật thao tác. Ảnh Chromium headless và đo
 tự động hoá không thay các kiểm tra đó; mắt người dùng cuối vẫn là cổng
 cuối cho hài hoà giao diện.
+
+## Đợt cảnh báo chủ động (0.6.0, 2026-12-26)
+
+Ảnh chụp lại bằng Chrome headless trên máy vận hành từ console release
+thật: lab 3 chi nhánh (hub thông suốt, branch-a báo trễ 220 mili-giây/
+mất gói 2,5% nên "Đường đang chậm", branch-b lùi liên lạc 12 phút nên
+"Mất kết nối"), tạo admin qua form thật, chụp dashboard rồi đăng xuất
+chụp đăng nhập; desktop 1280px + điện thoại 390px, sáng + tối, 8 ảnh
+tổng 391673 byte sau nén bảng màu.
+
+| # | Điểm kiểm | Kết quả | Đã sửa |
+|---|---|---|---|
+| 25 | Mục "Cần chú ý" đầu dashboard: cảnh báo thật tách khỏi dữ liệu mẫu, tiếng đời thường, mép thẳng hàng desktop/điện thoại sáng/tối | Đạt, xem ảnh; cảnh báo thấy ngay 0 click, tự cập nhật 30 giây | Focus sau đăng nhập chuyển từ "Chi nhánh của bạn" sang tiêu đề "Cần chú ý" để trình đọc màn hình không bỏ qua cảnh báo |
+| 26 | Bảng chi nhánh thật thêm cột Trạng thái: điện thoại 390px chữ bị bóp (branch-a xuống dòng, badge vỡ) | Đã sửa, chụp lại: bảng thật tối thiểu 540px cuộn ngang trong khung, badge không xuống dòng, trang không tràn ngang (scrollWidth 390) | table.real min-width + badge nowrap |
+| 27 | Trợ năng cảnh báo: vùng aria-live assertive riêng chỉ đọc khi tập cảnh báo đổi, vùng polite cũ giữ tóm tắt; mục tiêu chạm <44px | Đo bằng Chrome: 0 nút <44px cả 8 ảnh; test xác định token aria-live assertive trong controller | — |
+
+Chưa kiểm: trình đọc màn hình thật, điện thoại thật, người dùng thật;
+mắt người dùng cuối vẫn là cổng cuối.
