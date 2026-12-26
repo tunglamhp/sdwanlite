@@ -17,6 +17,20 @@ pub struct PathMetrics {
     pub up: bool,
 }
 
+impl PathMetrics {
+    /// Số đo hợp lệ: hữu hạn, không âm, loss trong [0,1].
+    pub fn is_valid(&self) -> bool {
+        self.latency_ms.is_finite()
+            && self.jitter_ms.is_finite()
+            && self.loss_ratio.is_finite()
+            && self.available_mbps.is_finite()
+            && self.latency_ms >= 0.0
+            && self.jitter_ms >= 0.0
+            && (0.0..=1.0).contains(&self.loss_ratio)
+            && self.available_mbps >= 0.0
+    }
+}
+
 /// Ngưỡng SLA của một lớp lưu lượng (ý định nghiệp vụ).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SlaProfile {
@@ -63,8 +77,7 @@ pub struct Path {
 
 /// Đường có đáp ứng SLA hay không.
 pub fn meets_sla(m: &PathMetrics, sla: &SlaProfile) -> bool {
-    m.up
-        && m.latency_ms <= sla.max_latency_ms
+    m.up && m.latency_ms <= sla.max_latency_ms
         && m.jitter_ms <= sla.max_jitter_ms
         && m.loss_ratio <= sla.max_loss_ratio
         && m.available_mbps >= sla.min_available_mbps
@@ -76,10 +89,7 @@ pub fn score(m: &PathMetrics, cost_weight: f64) -> f64 {
     if !m.up {
         return f64::INFINITY;
     }
-    m.latency_ms
-        + 2.0 * m.jitter_ms
-        + 10_000.0 * m.loss_ratio
-        + 10.0 * cost_weight.max(0.0)
+    m.latency_ms + 2.0 * m.jitter_ms + 10_000.0 * m.loss_ratio + 10.0 * cost_weight.max(0.0)
         - m.available_mbps.min(100.0) * 0.1
 }
 
@@ -87,7 +97,10 @@ pub fn score(m: &PathMetrics, cost_weight: f64) -> f64 {
 /// trong nhóm đó lấy điểm thấp nhất; không đường nào đạt SLA thì vẫn
 /// chọn đường sống tốt nhất thay vì cắt lưu lượng.
 pub fn choose_path<'a>(paths: &'a [Path], sla: &SlaProfile) -> Option<&'a Path> {
-    let alive: Vec<&Path> = paths.iter().filter(|p| p.metrics.up).collect();
+    let alive: Vec<&Path> = paths
+        .iter()
+        .filter(|p| p.metrics.up && p.metrics.is_valid())
+        .collect();
     if alive.is_empty() {
         return None;
     }
@@ -96,14 +109,16 @@ pub fn choose_path<'a>(paths: &'a [Path], sla: &SlaProfile) -> Option<&'a Path> 
         .copied()
         .filter(|p| meets_sla(&p.metrics, sla))
         .collect();
-    let pool = if compliant.is_empty() { &alive } else { &compliant };
-    pool.iter()
-        .copied()
-        .min_by(|a, b| {
-            score(&a.metrics, a.cost_weight)
-                .partial_cmp(&score(&b.metrics, b.cost_weight))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+    let pool = if compliant.is_empty() {
+        &alive
+    } else {
+        &compliant
+    };
+    pool.iter().copied().min_by(|a, b| {
+        score(&a.metrics, a.cost_weight)
+            .partial_cmp(&score(&b.metrics, b.cost_weight))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
 }
 
 /// Làm mượt số đo bằng trung bình trượt hàm mũ (EWMA) để một mẫu xấu
@@ -118,12 +133,19 @@ impl MetricsSmoother {
     /// `alpha` trong (0, 1]: càng lớn càng phản ứng nhanh với mẫu mới.
     pub fn new(alpha: f64) -> Self {
         Self {
-            alpha: alpha.clamp(0.01, 1.0),
+            alpha: if alpha.is_finite() {
+                alpha.clamp(0.01, 1.0)
+            } else {
+                0.3
+            },
             current: None,
         }
     }
 
     pub fn update(&mut self, sample: PathMetrics) -> PathMetrics {
+        if !sample.is_valid() {
+            return self.current.unwrap_or(sample);
+        }
         let out = match self.current {
             None => sample,
             Some(prev) => {
@@ -241,6 +263,8 @@ pub struct EdgeRecord {
     pub overlay_ip: String,
     /// Endpoint công khai để peer kết nối, nếu biết (host:port).
     pub endpoint: Option<String>,
+    /// Vân tay SHA-256 chứng chỉ TLS của edge (xác thực mTLS), nếu đã đăng ký.
+    pub cert_fingerprint: Option<String>,
 }
 
 /// Kiểm tra định dạng khoá công khai WireGuard: 44 ký tự base64, kết thúc '='.
@@ -280,7 +304,7 @@ impl OverlayAllocator {
     pub fn allocate(&mut self) -> Option<String> {
         loop {
             let n = self.next;
-            if n >= 0xFFFE {
+            if n > 0xFFFE {
                 return None;
             }
             self.next += 1;
@@ -297,9 +321,10 @@ impl OverlayAllocator {
     pub fn observe(&mut self, ip: &str) {
         let parts: Vec<&str> = ip.split('.').collect();
         if parts.len() == 4 && parts[0] == "10" && parts[1] == "77" {
-            if let (Ok(third), Ok(fourth)) =
-                (parts[2].parse::<u32>(), parts[3].parse::<u32>())
-            {
+            if let (Ok(third), Ok(fourth)) = (parts[2].parse::<u32>(), parts[3].parse::<u32>()) {
+                if third > 255 || fourth == 0 || fourth >= 255 {
+                    return;
+                }
                 let n = (third << 8) | fourth;
                 if n >= self.next {
                     self.next = n + 1;
@@ -427,7 +452,10 @@ mod tests {
             latency_ms: 400.0,
             ..base
         });
-        assert!(spiked.latency_ms < 150.0, "spike phải bị làm mượt: {spiked:?}");
+        assert!(
+            spiked.latency_ms < 150.0,
+            "spike phải bị làm mượt: {spiked:?}"
+        );
         let dead = s.update(PathMetrics { up: false, ..base });
         assert!(!dead.up, "chết phải báo ngay, không làm mượt");
     }
@@ -448,8 +476,11 @@ mod tests {
         let b = path("b", 55.0, 10.0, 0.0, 50.0, true);
         for _ in 0..5 {
             assert_eq!(
-                sel.update(&[a_slightly_better.clone(), b.clone()], &SlaProfile::BUSINESS)
-                    .as_deref(),
+                sel.update(
+                    &[a_slightly_better.clone(), b.clone()],
+                    &SlaProfile::BUSINESS
+                )
+                .as_deref(),
                 Some("b")
             );
         }
@@ -466,7 +497,8 @@ mod tests {
             Some("b")
         );
         assert_eq!(
-            sel.update(&[a_much_better, b], &SlaProfile::BUSINESS).as_deref(),
+            sel.update(&[a_much_better, b], &SlaProfile::BUSINESS)
+                .as_deref(),
             Some("a")
         );
     }
@@ -477,7 +509,8 @@ mod tests {
         let a = path("a", 30.0, 5.0, 0.0, 50.0, true);
         let b = path("b", 80.0, 10.0, 0.0, 50.0, true);
         assert_eq!(
-            sel.update(&[a, b.clone()], &SlaProfile::REALTIME).as_deref(),
+            sel.update(&[a, b.clone()], &SlaProfile::REALTIME)
+                .as_deref(),
             Some("a")
         );
         let a_dead = path("a", 30.0, 5.0, 0.0, 50.0, false);
@@ -486,6 +519,28 @@ mod tests {
             Some("b"),
             "đường chết phải failover ngay, không chờ xác nhận"
         );
+    }
+
+    #[test]
+    fn invalid_metrics_never_selected_or_smoothed() {
+        let nan = path("nan", f64::NAN, 0.0, 0.0, 100.0, true);
+        let good = path("good", 50.0, 5.0, 0.0, 50.0, true);
+        assert_eq!(
+            choose_path(&[nan.clone(), good], &SlaProfile::REALTIME).map(|p| p.id.as_str()),
+            Some("good")
+        );
+        let mut smoother = MetricsSmoother::new(0.5);
+        let first = smoother.update(path("a", 40.0, 4.0, 0.0, 50.0, true).metrics);
+        let after_nan = smoother.update(nan.metrics);
+        assert_eq!(first.latency_ms, after_nan.latency_ms);
+    }
+
+    #[test]
+    fn allocator_ignores_invalid_observed_addresses() {
+        let mut alloc = OverlayAllocator::default();
+        alloc.observe("10.77.999.1");
+        alloc.observe("10.77.0.255");
+        assert_eq!(alloc.allocate().as_deref(), Some("10.77.0.1"));
     }
 
     #[test]
@@ -520,6 +575,7 @@ mod tests {
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
             overlay_ip: "10.77.0.1".into(),
             endpoint: None,
+            cert_fingerprint: None,
         };
         let peer = EdgeRecord {
             site: "branch".into(),
@@ -527,6 +583,7 @@ mod tests {
             public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
             overlay_ip: "10.77.0.2".into(),
             endpoint: Some("203.0.113.10:51820".into()),
+            cert_fingerprint: None,
         };
         let cfg = render_wireguard_config(&me, &[me.clone(), peer], "PRIVATE", 51820);
         assert!(cfg.contains("Address = 10.77.0.1/16"));

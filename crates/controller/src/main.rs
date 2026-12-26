@@ -55,7 +55,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 impl Registry {
@@ -84,7 +87,7 @@ impl Registry {
         if let Ok(text) = std::fs::read_to_string(store_path) {
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
-                if f.len() == 5 {
+                if f.len() == 5 || f.len() == 6 {
                     let rec = EdgeRecord {
                         site: f[0].to_string(),
                         edge: f[1].to_string(),
@@ -94,6 +97,11 @@ impl Registry {
                             None
                         } else {
                             Some(f[4].to_string())
+                        },
+                        cert_fingerprint: if f.len() == 6 && f[5] != "-" {
+                            Some(f[5].to_string())
+                        } else {
+                            None
                         },
                     };
                     reg.allocator.observe(&rec.overlay_ip);
@@ -108,12 +116,13 @@ impl Registry {
         let mut text = String::new();
         for rec in self.edges.values() {
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
                 rec.site,
                 rec.edge,
                 rec.public_key,
                 rec.overlay_ip,
-                rec.endpoint.as_deref().unwrap_or("-")
+                rec.endpoint.as_deref().unwrap_or("-"),
+                rec.cert_fingerprint.as_deref().unwrap_or("-")
             ));
         }
         // Ghi nguyên tử: file tạm rồi đổi tên.
@@ -159,6 +168,7 @@ impl Registry {
         edge: &str,
         public_key: &str,
         endpoint: Option<String>,
+        cert_fingerprint: Option<String>,
     ) -> Result<String, String> {
         if !valid_name(site) || !valid_name(edge) {
             return Err("ERR invalid-name".to_string());
@@ -170,6 +180,9 @@ impl Registry {
         if let Some(existing) = self.edges.get_mut(&key) {
             // Đăng ký lại cùng edge: giữ nguyên địa chỉ, cập nhật khoá/endpoint.
             existing.public_key = public_key.to_string();
+            if cert_fingerprint.is_some() {
+                existing.cert_fingerprint = cert_fingerprint;
+            }
             if endpoint.is_some() {
                 existing.endpoint = endpoint;
             }
@@ -189,6 +202,7 @@ impl Registry {
                 public_key: public_key.to_string(),
                 overlay_ip: ip.clone(),
                 endpoint,
+                cert_fingerprint,
             },
         );
         self.save();
@@ -196,7 +210,30 @@ impl Registry {
     }
 }
 
-fn handle(stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, registry: Arc<Mutex<Registry>>) {
+/// Nạp lại sổ từ đĩa dưới khoá file: issue-code (tiến trình riêng) và
+/// controller đang chạy không ghi đè lẫn nhau.
+fn reload_locked(reg: &mut Registry) {
+    let fresh = Registry::load(&reg.store_path.clone());
+    reg.edges = fresh.edges;
+    reg.codes = fresh.codes;
+    reg.allocator = fresh.allocator;
+}
+
+fn store_lock(store: &str) -> std::fs::File {
+    use fs2::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(format!("{store}.lock"))
+        .expect("open store lock");
+    file.lock_exclusive().expect("lock store");
+    file
+}
+
+fn handle(
+    stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    registry: Arc<Mutex<Registry>>,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
@@ -205,12 +242,28 @@ fn handle(stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, regi
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        if line.len() > 8192 {
+            let _ = reader.get_mut().write_all(b"ERR line-too-long\n");
+            return;
+        }
+        let peer_fingerprint = reader
+            .get_ref()
+            .conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| sha256_hex(cert.as_ref()));
         let parts: Vec<&str> = line.split_whitespace().collect();
         let reply = match parts.as_slice() {
             ["PING"] => "PONG\n".to_string(),
-            ["ENROLL", site, edge, public_key, code] => {
-                enroll_reply(&registry, site, edge, public_key, code, None)
-            }
+            ["ENROLL", site, edge, public_key, code] => enroll_reply(
+                &registry,
+                site,
+                edge,
+                public_key,
+                code,
+                None,
+                peer_fingerprint.clone(),
+            ),
             ["ENROLL", site, edge, public_key, code, endpoint] => enroll_reply(
                 &registry,
                 site,
@@ -218,30 +271,37 @@ fn handle(stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, regi
                 public_key,
                 code,
                 Some(endpoint.to_string()),
+                peer_fingerprint.clone(),
             ),
             ["PEERS", site, edge] => {
                 let known = {
-                    let reg = registry.lock().unwrap();
+                    let mut reg = registry.lock().unwrap();
+                    reload_locked(&mut reg);
                     reg.edges
-                        .contains_key(&(site.to_string(), edge.to_string()))
+                        .get(&(site.to_string(), edge.to_string()))
+                        .map(|rec| {
+                            rec.cert_fingerprint.is_some()
+                                && rec.cert_fingerprint == peer_fingerprint
+                        })
+                        .unwrap_or(false)
                 };
                 if !known {
-                    "ERR not-enrolled\n".to_string()
+                    "ERR not-authenticated\n".to_string()
                 } else {
-                let reg = registry.lock().unwrap();
-                let mut out = String::new();
-                for rec in reg.edges.values() {
-                    out.push_str(&format!(
-                        "PEER {} {} {} {} {}\n",
-                        rec.site,
-                        rec.edge,
-                        rec.public_key,
-                        rec.overlay_ip,
-                        rec.endpoint.as_deref().unwrap_or("-")
-                    ));
-                }
-                out.push_str("END\n");
-                out
+                    let reg = registry.lock().unwrap();
+                    let mut out = String::new();
+                    for rec in reg.edges.values() {
+                        out.push_str(&format!(
+                            "PEER {} {} {} {} {}\n",
+                            rec.site,
+                            rec.edge,
+                            rec.public_key,
+                            rec.overlay_ip,
+                            rec.endpoint.as_deref().unwrap_or("-")
+                        ));
+                    }
+                    out.push_str("END\n");
+                    out
                 }
             }
             ["POLICY"] => concat!(
@@ -267,14 +327,94 @@ fn enroll_reply(
     public_key: &str,
     code: &str,
     endpoint: Option<String>,
+    cert_fingerprint: Option<String>,
 ) -> String {
+    // Kiểm tra dữ liệu TRƯỚC khi tiêu huỷ mã: khoá sai không đốt mã đúng.
+    if !valid_name(site) || !valid_name(edge) {
+        return "ERR invalid-name\n".to_string();
+    }
+    if !valid_wireguard_public_key(public_key) {
+        return "ERR invalid-public-key\n".to_string();
+    }
+    if let Some(ep) = &endpoint {
+        let valid_ep = ep
+            .rsplit_once(':')
+            .map(|(host, port)| {
+                !host.is_empty() && port.parse::<u16>().map(|v| v > 0).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !valid_ep {
+            return "ERR invalid-endpoint\n".to_string();
+        }
+    }
     let mut reg = registry.lock().unwrap();
+    let _lock = store_lock(&reg.store_path.clone());
+    reload_locked(&mut reg);
     if !reg.consume_code(site, edge, code) {
         return "ERR invalid-or-expired-code\n".to_string();
     }
-    match reg.enroll(site, edge, public_key, endpoint) {
+    match reg.enroll(site, edge, public_key, endpoint, cert_fingerprint) {
         Ok(ip) => format!("OK {ip}\n"),
         Err(e) => format!("{e}\n"),
+    }
+}
+
+/// Chấp nhận mọi chứng chỉ client ở tầng TLS; danh tính được kiểm tra bằng
+/// vân tay chứng chỉ đã ghi khi đăng ký (PEERS), không tin chuỗi CA ngoài.
+#[derive(Debug)]
+struct AcceptAnyClientCert;
+
+impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+    #[allow(deprecated)]
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+    #[allow(deprecated)]
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -315,6 +455,7 @@ fn issue_code(store: &str, site: &str, edge: &str) {
         &hex[16..24],
         &hex[24..32]
     );
+    let _lock = store_lock(store);
     let mut reg = Registry::load(store);
     // Mã mới thay mã cũ chưa dùng của cùng edge.
     reg.codes.retain(|c| !(c.site == site && c.edge == edge));
@@ -328,12 +469,12 @@ fn issue_code(store: &str, site: &str, edge: &str) {
     println!("{code}");
 }
 
+#[allow(deprecated)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("issue-code") {
         // issue-code <store> <site> <edge> — in mã một lần duy nhất ra stdout.
-        let (Some(store), Some(site), Some(edge)) = (args.get(2), args.get(3), args.get(4))
-        else {
+        let (Some(store), Some(site), Some(edge)) = (args.get(2), args.get(3), args.get(4)) else {
             eprintln!("dùng: issue-code <store> <site> <edge>");
             std::process::exit(2);
         };
@@ -347,13 +488,17 @@ fn main() {
         .unwrap_or("controller-registry.tsv");
     let (cert_der, key_der) = load_or_create_cert(store);
     println!("cert-sha256 {}", sha256_hex(&cert_der));
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der)],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
-        )
-        .expect("tls server config");
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_client_cert_verifier(Arc::new(AcceptAnyClientCert))
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(cert_der)],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+    )
+    .expect("tls server config");
     let config = Arc::new(config);
     let registry = Arc::new(Mutex::new(Registry::load(store)));
     let listener = TcpListener::bind(addr).expect("bind controller");
@@ -361,15 +506,25 @@ fn main() {
         "sdwan-controller {} listening on {addr} (TLS, cert pinning)",
         env!("CARGO_PKG_VERSION")
     );
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(tcp) => {
+                if active.load(std::sync::atomic::Ordering::SeqCst) >= 64 {
+                    drop(tcp);
+                    continue;
+                }
+                let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+                active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let active_done = Arc::clone(&active);
                 let reg = Arc::clone(&registry);
                 let cfg = Arc::clone(&config);
                 std::thread::spawn(move || {
                     if let Ok(conn) = rustls::ServerConnection::new(cfg) {
                         handle(rustls::StreamOwned::new(conn, tcp), reg);
                     }
+                    active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
             }
             Err(e) => eprintln!("accept error: {e}"),

@@ -26,35 +26,54 @@ fn main() {
         }
         Some("simulate") => simulate(),
         Some("enroll") => {
-            // enroll <controller> <cert-sha256> <site> <edge> <public_key> <code> [endpoint]
-            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(key), Some(code)) = (
+            // enroll <controller> <cert-sha256> <site> <edge> <public_key> <identity_cert> <identity_key> [endpoint]
+            // Mã một lần đọc từ biến môi trường SDWAN_ENROLL_CODE, không qua argv.
+            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(key), Some(cert), Some(ikey)) = (
                 args.get(2),
                 args.get(3),
                 args.get(4),
                 args.get(5),
                 args.get(6),
                 args.get(7),
+                args.get(8),
             ) else {
-                eprintln!("dùng: enroll <controller> <cert-sha256> <site> <edge> <public_key> <code> [endpoint]");
+                eprintln!("dùng: SDWAN_ENROLL_CODE=... enroll <controller> <cert-sha256> <site> <edge> <public_key> <identity_cert> <identity_key> [endpoint]");
                 std::process::exit(2);
             };
-            let endpoint = args.get(8).map(String::as_str);
-            enroll(ctrl, pin, site, edge, key, code, endpoint);
+            let code = std::env::var("SDWAN_ENROLL_CODE").unwrap_or_else(|_| {
+                eprintln!("thiếu SDWAN_ENROLL_CODE");
+                std::process::exit(2);
+            });
+            let endpoint = args.get(9).map(String::as_str);
+            enroll(ctrl, pin, site, edge, key, &code, cert, ikey, endpoint);
         }
         Some("wg-config") => {
-            // wg-config <controller> <cert-sha256> <site> <edge> <private_key_file>
+            // wg-config <controller> <cert-sha256> <site> <edge> <private_key_file> <identity_cert> <identity_key>
             // Khoá riêng đọc từ file tại máy edge, không gửi đi đâu.
-            let (Some(ctrl), Some(pin), Some(site), Some(edge), Some(key_file)) = (
+            let (
+                Some(ctrl),
+                Some(pin),
+                Some(site),
+                Some(edge),
+                Some(key_file),
+                Some(cert),
+                Some(ikey),
+            ) = (
                 args.get(2),
                 args.get(3),
                 args.get(4),
                 args.get(5),
                 args.get(6),
-            ) else {
-                eprintln!("dùng: wg-config <controller> <cert-sha256> <site> <edge> <private_key_file>");
+                args.get(7),
+                args.get(8),
+            )
+            else {
+                eprintln!(
+                    "dùng: wg-config <controller> <cert-sha256> <site> <edge> <private_key_file> <identity_cert> <identity_key>"
+                );
                 std::process::exit(2);
             };
-            wg_config(ctrl, pin, site, edge, key_file);
+            wg_config(ctrl, pin, site, edge, key_file, cert, ikey);
         }
         _ => {
             eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ...", env!("CARGO_PKG_VERSION"));
@@ -173,6 +192,7 @@ struct PinnedCertVerifier {
     expected_sha256_hex: String,
 }
 
+#[allow(deprecated)] // ring provider: chưa dùng hậu lượng tử ở giai đoạn lab
 impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
@@ -230,16 +250,53 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-fn controller_command(ctrl: &str, pin_sha256_hex: &str, command: &str) -> Vec<String> {
+#[allow(deprecated)]
+fn load_or_create_identity(cert_path: &str, key_path: &str) -> (Vec<u8>, Vec<u8>) {
+    if let (Ok(cert), Ok(key)) = (std::fs::read(cert_path), std::fs::read(key_path)) {
+        return (cert, key);
+    }
+    let certified = rcgen::generate_simple_self_signed(vec!["sdwan-edge".to_string()])
+        .expect("generate edge identity");
+    let cert_der = certified.cert.der().to_vec();
+    let key_der = certified.key_pair.serialize_der();
+    std::fs::write(cert_path, &cert_der).expect("write identity cert");
+    std::fs::write(key_path, &key_der).expect("write identity key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    (cert_der, key_der)
+}
+
+#[allow(deprecated)]
+fn controller_command(
+    ctrl: &str,
+    pin_sha256_hex: &str,
+    identity_cert: &str,
+    identity_key: &str,
+    command: &str,
+) -> Vec<String> {
     let tcp = TcpStream::connect(ctrl).expect("connect controller");
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
-            expected_sha256_hex: pin_sha256_hex.to_string(),
-        }))
-        .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from("sdwan-controller")
-        .expect("server name");
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    let (cert_der, key_der) = load_or_create_identity(identity_cert, identity_key);
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .dangerous()
+    .with_custom_certificate_verifier(std::sync::Arc::new(PinnedCertVerifier {
+        expected_sha256_hex: pin_sha256_hex.to_string(),
+    }))
+    .with_client_auth_cert(
+        vec![rustls::pki_types::CertificateDer::from(cert_der)],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into()),
+    )
+    .expect("client auth cert");
+    let server_name =
+        rustls::pki_types::ServerName::try_from("sdwan-controller").expect("server name");
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
         .expect("tls client");
     let mut stream = rustls::StreamOwned::new(conn, tcp);
@@ -265,6 +322,7 @@ fn controller_command(ctrl: &str, pin_sha256_hex: &str, command: &str) -> Vec<St
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enroll(
     ctrl: &str,
     pin: &str,
@@ -272,24 +330,40 @@ fn enroll(
     edge: &str,
     public_key: &str,
     code: &str,
+    identity_cert: &str,
+    identity_key: &str,
     endpoint: Option<&str>,
 ) {
     let cmd = match endpoint {
         Some(ep) => format!("ENROLL {site} {edge} {public_key} {code} {ep}"),
         None => format!("ENROLL {site} {edge} {public_key} {code}"),
     };
-    for line in controller_command(ctrl, pin, &cmd) {
+    for line in controller_command(ctrl, pin, identity_cert, identity_key, &cmd) {
         println!("{line}");
     }
 }
 
-fn wg_config(ctrl: &str, pin: &str, site: &str, edge: &str, private_key_file: &str) {
+fn wg_config(
+    ctrl: &str,
+    pin: &str,
+    site: &str,
+    edge: &str,
+    private_key_file: &str,
+    identity_cert: &str,
+    identity_key: &str,
+) {
     let private_key = std::fs::read_to_string(private_key_file)
         .expect("read private key file")
         .trim()
         .to_string();
     let mut peers: Vec<EdgeRecord> = Vec::new();
-    for line in controller_command(ctrl, pin, &format!("PEERS {site} {edge}")) {
+    for line in controller_command(
+        ctrl,
+        pin,
+        identity_cert,
+        identity_key,
+        &format!("PEERS {site} {edge}"),
+    ) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() == 6 && f[0] == "PEER" {
             peers.push(EdgeRecord {
@@ -302,6 +376,7 @@ fn wg_config(ctrl: &str, pin: &str, site: &str, edge: &str, private_key_file: &s
                 } else {
                     Some(f[5].to_string())
                 },
+                cert_fingerprint: None,
             });
         }
     }
@@ -310,5 +385,8 @@ fn wg_config(ctrl: &str, pin: &str, site: &str, edge: &str, private_key_file: &s
         .find(|p| p.site == site && p.edge == edge)
         .expect("edge chưa đăng ký với controller — chạy enroll trước")
         .clone();
-    print!("{}", render_wireguard_config(&me, &peers, &private_key, 51820));
+    print!(
+        "{}",
+        render_wireguard_config(&me, &peers, &private_key, 51820)
+    );
 }

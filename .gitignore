@@ -3,3 +3,10 @@
 .env
 *.key
 *.pem
+*.tsv
+*.codes.tsv
+*.cert.der
+*.key.der
+*.tmp
+wg*.conf
+controller-registry*

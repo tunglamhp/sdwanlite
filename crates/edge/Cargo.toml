@@ -8,3 +8,4 @@ license.workspace = true
 sdwan-core = { path = "../core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
+rcgen = "0.13"
