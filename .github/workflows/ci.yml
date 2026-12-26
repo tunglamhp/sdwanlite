@@ -21,3 +21,34 @@ jobs:
         run: bash scripts/verify.sh
       - name: Pentest lab noi bo
         run: bash scripts/pentest-lab.sh
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ra advisory dependency (RustSec)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+  arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Cai trinh bien dich C cho ARM64
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Cross-build ARM64 va do dung luong
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target aarch64-unknown-linux-gnu -p sdwan-edge -p sdwan-controller
+          ls -l target/aarch64-unknown-linux-gnu/release/sdwan-edge target/aarch64-unknown-linux-gnu/release/sdwan-controller
+          file target/aarch64-unknown-linux-gnu/release/sdwan-edge

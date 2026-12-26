@@ -88,6 +88,54 @@ fn main() {
             let endpoint = args.get(9).map(String::as_str);
             enroll(ctrl, pin, site, edge, key, &code, cert, ikey, endpoint);
         }
+        Some("report") => {
+            // report <controller> <cert-sha256> <site> <edge> <identity_cert>
+            //   <identity_key> <rtt_ms> <loss_x10>
+            // Báo số đo đường gần nhất để console cảnh báo chủ động.
+            let (
+                Some(ctrl),
+                Some(pin),
+                Some(site),
+                Some(edge),
+                Some(cert),
+                Some(ikey),
+                Some(rtt),
+                Some(loss),
+            ) = (
+                args.get(2),
+                args.get(3),
+                args.get(4),
+                args.get(5),
+                args.get(6),
+                args.get(7),
+                args.get(8),
+                args.get(9),
+            )
+            else {
+                eprintln!("dùng: report <controller> <cert-sha256> <site> <edge> <identity_cert> <identity_key> <rtt_ms> <loss_x10>");
+                std::process::exit(2);
+            };
+            let valid = |v: &str, max: u64| parse_strict_u64(v).is_some_and(|n| n <= max);
+            if !valid(rtt, 10_000) || !valid(loss, 1_000) {
+                eprintln!(
+                    "ERR rtt_ms 0..=10000, loss_x10 0..=1000 (mất gói % nhân 10), dạng số chuẩn"
+                );
+                std::process::exit(2);
+            }
+            let lines = controller_command(
+                ctrl,
+                pin,
+                cert,
+                ikey,
+                &format!("REPORT {site} {edge} {rtt} {loss}"),
+            );
+            for line in &lines {
+                println!("{line}");
+            }
+            if !lines.iter().any(|l| l == "OK reported") {
+                std::process::exit(1);
+            }
+        }
         Some("wg-config") => {
             // wg-config <controller> <cert-sha256> <site> <edge> <private_key_file> <identity_cert> <identity_key>
             // Khoá riêng đọc từ file tại máy edge, không gửi đi đâu.

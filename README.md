@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.5.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.6.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.5.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.6.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -133,12 +133,16 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.5.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.6.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    mạng site (LAN/MTU/DNS) trong gói ký số với health-check ngữ nghĩa và
    `wg0.conf` do edge sinh, console TLS tích hợp đăng nhập/phân quyền
    admin/chỉ xem + audit log, console dễ dùng + trợ năng, pentest lab nội
-   bộ theo Rules of Engagement, và overlay/QoS áp lên interface thật
+   bộ theo Rules of Engagement, cảnh báo chủ động trên console (mục
+   "Cần chú ý": mất kết nối/đường đang chậm từ lần liên lạc xác thực và
+   số đo edge tự báo, tự cập nhật 30 giây, aria-live), rà advisory
+   dependency bằng cargo audit (đã vá RUSTSEC-2026-0620, CI rà mỗi
+   PR/push) + cross-build ARM64 trên CI, và overlay/QoS áp lên interface thật
    trong lab cách ly (network namespace: controller phát gói ký SITE,
    edge áp + sinh cấu hình, interface dựng từ chính cấu hình đó, NAT,
    DNS qua tunnel, đa WAN giả lập failover, QoS 3 lớp đo thật bằng chính

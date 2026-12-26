@@ -23,7 +23,7 @@
 - [x] Console tối thiểu lab (trạng thái chi nhánh/thiết bị thật;
       đường/ứng dụng là dữ liệu mẫu xem trước gắn nhãn, chỉ lab/localhost):
       test controller + lab-test console + ảnh chụp docs/screenshots/,
-      sổ lệch docs/UI-LEDGER.md. Cảnh báo chủ động chưa có.
+      sổ lệch docs/UI-LEDGER.md. Cảnh báo chủ động làm ở đợt 0.6.0 dưới đây.
 - [x] Console đăng nhập/phân quyền admin/chỉ xem trong lab (mã thiết lập một lần,
       Argon2id, phiên cookie HttpOnly + SameSite=Strict, CSRF, khoá dò
       mật khẩu, audit log): test controller + lab-test console auth
@@ -97,7 +97,7 @@ bằng chứng đo được mới sang phase sau.
   nhiễu đo). Dung lượng controller 1.601.920 → 1.606.016 B, edge giữ
   1.500.512 B, trong ngân sách. Bằng chứng: docs/UI-LEDGER.md mục
   18-24, docs/screenshots/ 8 ảnh chụp lại, test trợ năng xác định trong
-  crates/controller. Chưa: cảnh báo chủ động, kiểm với người dùng
+  crates/controller. Chưa lúc đó: cảnh báo chủ động (làm ở 0.6.0), kiểm với người dùng
   thật, trình đọc màn hình thật, điện thoại thật.
 - [x] Phase 4 — Mở rộng trong lab cách ly (test + verify 9/9 + lab
   network namespace trên máy vận hành, không chạm mạng thật): cấu hình
@@ -134,6 +134,20 @@ bằng chứng đo được mới sang phase sau.
   máy vận hành (handshake 0,11 s, failover 61 ms, thoại 399,83 →
   0,58 ms). Dung lượng edge 1.530.688 B, controller 1.635.456 B trong
   ngân sách. Chưa: thiết bị thật, nhiều edge chung site, pilot BLOCK.
+- [x] Cảnh báo chủ động + rà advisory + chuẩn bị pentest độc lập
+  (0.6.0, lab, test + verify 9/9 + pentest lab + cargo audit): console
+  mục "Cần chú ý" tự hiện/tự cập nhật 30 giây, aria-live chỉ đọc khi
+  cảnh báo đổi; trạng thái thông suốt/đường đang chậm/mất kết nối/chưa
+  rõ từ lần liên lạc xác thực (`<store>.seen.tsv` 0600) + số đo edge báo
+  qua REPORT mTLS; ảnh docs/screenshots/ 8 ảnh, sổ lệch mục 25-27.
+  cargo audit 0.23.0 bắt RUSTSEC-2026-0620 (curve25519-dalek 4.1.3) đã
+  vá bằng ed25519/x25519-dalek 3.0.0 + curve25519-dalek 5.1.0, rà lại
+  sạch 0/75, CI thêm job advisory + cross-build ARM64; lõi cross-build
+  aarch64-musl tại máy vận hành, edge/controller ARM chờ CI/thiết bị
+  thật. Gói pentest độc lập RoE + checklist DPIA soạn ở phạm vi riêng
+  tư, chưa chạy ngoài. Dung lượng trong ngân sách cũ nhờ opt-level "z"
+  đo lại nhỏ hơn "s" ở cây này. Chưa: pentest độc lập chạy thật, pháp
+  lý dữ liệu cuối, thiết bị ARM thật, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

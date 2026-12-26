@@ -67,11 +67,20 @@
   button:focus-visible,input:focus-visible,select:focus-visible{
     outline:3px solid var(--accent);outline-offset:2px}
   button[disabled]{opacity:.55;cursor:wait}
-  .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;
+  .badge{display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:13px;
     font-weight:700;vertical-align:middle}
   .badge.lab{background:var(--warn-bg);color:var(--warn-text);border:1px solid var(--warn-border)}
   .badge.demo{background:var(--demo-bg);color:var(--demo-text)}
   .badge.ok{background:var(--ok-bg);color:var(--ok)}
+  .badge.warn{background:var(--warn-bg);color:var(--warn-text);border:1px solid var(--warn-border)}
+  .badge.err{background:var(--err-bg);color:var(--err-text);border:1px solid var(--err-border)}
+  .alerts{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+  .alerts li{background:var(--surface);border:1px solid var(--border);
+    border-left:6px solid var(--ok);border-radius:12px;padding:12px 16px;box-shadow:var(--shadow)}
+  .alerts li.degraded{border-left-color:var(--warn-border)}
+  .alerts li.lost{border-left-color:var(--err-border)}
+  .alerts li.unknown{border-left-color:var(--border-strong)}
+  .alerts p{margin:4px 0 0;color:var(--muted)}
   .badge.role{background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
   .notice{margin:20px 0 0;padding:14px 16px;border-radius:12px;
     background:var(--warn-bg);color:var(--warn-text);
@@ -138,6 +147,7 @@
     th,td{padding:10px 8px}
     table{font-size:15px}
     .form-row{grid-template-columns:1fr}
+    table.real{min-width:540px}
     .auth-box{margin-top:24px}
   }
 </style>
@@ -172,6 +182,7 @@
 
   <div id="alert" class="alert" role="alert" hidden></div>
   <p class="visually-hidden" id="live-status" aria-live="polite"></p>
+  <p class="visually-hidden" id="live-alerts" aria-live="assertive"></p>
 
   <!-- Màn thiết lập đầu tiên -->
   <div class="auth-box" id="setup-view" hidden>
@@ -220,6 +231,16 @@
 
   <!-- Bảng điều khiển sau đăng nhập -->
   <div id="dashboard" hidden>
+    <section aria-labelledby="alerts-h">
+      <h2 id="alerts-h" tabindex="-1">Cần chú ý</h2>
+      <p class="lead">Cảnh báo tự hiện khi chi nhánh mất kết nối hoặc đường
+        truyền đang chậm, không cần bấm gì. Trang tự cập nhật mỗi 30 giây;
+        trình đọc màn hình chỉ đọc khi cảnh báo thay đổi.</p>
+      <div id="alerts-body">
+        <div class="empty"><strong>Đang tải…</strong>Đang đọc trạng thái chi nhánh.</div>
+      </div>
+    </section>
+
     <section aria-labelledby="real-h">
       <h2 id="real-h" tabindex="-1">Chi nhánh của bạn</h2>
       <p class="lead">Các chi nhánh đã đăng ký thật với hệ thống. Phần dễ
@@ -457,9 +478,72 @@
     }
     document.getElementById("admin-section").hidden=
       !(loggedIn&&me&&me.role==="admin");
-    var headingId=view==="setup"?"setup-h":view==="login"?"login-h":"real-h";
+    var headingId=view==="setup"?"setup-h":view==="login"?"login-h":"alerts-h";
     var heading=document.getElementById(headingId);
     if(heading){heading.focus();}
+  }
+
+  var lastAlertKey="";
+  function ageText(age){
+    if(age===null||age===undefined){return "chưa rõ lần liên lạc gần nhất";}
+    if(age<60){return "liên lạc cách đây "+age+" giây";}
+    if(age<3600){return "liên lạc cách đây "+Math.floor(age/60)+" phút";}
+    return "liên lạc cách đây "+Math.floor(age/3600)+" giờ";
+  }
+  function stateBadge(state){
+    var b=el("span");
+    if(state==="ok"){b.className="badge ok";b.textContent="Thông suốt";}
+    else if(state==="degraded"){b.className="badge warn";b.textContent="Đường đang chậm";}
+    else if(state==="lost"){b.className="badge err";b.textContent="Mất kết nối";}
+    else{b.className="badge role";b.textContent="Chưa rõ";}
+    return b;
+  }
+  function renderAlerts(edges){
+    var body=document.getElementById("alerts-body");
+    body.textContent="";
+    var bad=edges.filter(function(e){return e.state!=="ok";});
+    var key=bad.map(function(e){return e.site+"/"+e.edge+":"+e.state;}).join(",");
+    if(key!==lastAlertKey){
+      if(lastAlertKey!==""||bad.length){
+        document.getElementById("live-alerts").textContent=bad.length?
+          "Cần chú ý: "+bad.map(function(e){
+            return e.site+" "+(e.state==="lost"?"mất kết nối":
+              e.state==="degraded"?"đường đang chậm":"chưa rõ trạng thái");
+          }).join("; ")+".":
+          "Mọi chi nhánh đã thông suốt trở lại.";
+      }
+      lastAlertKey=key;
+    }
+    if(!edges.length){
+      var empty=el("div");empty.className="empty";
+      empty.appendChild(el("strong","Chưa có chi nhánh thật nào"));
+      empty.appendChild(el("span","Khi chi nhánh đăng ký, cảnh báo mất kết nối hoặc đường chậm sẽ hiện tại đây."));
+      body.appendChild(empty);return;
+    }
+    if(!bad.length){
+      var okBox=el("div");okBox.className="empty";
+      okBox.appendChild(el("strong","Mọi chi nhánh đang thông suốt"));
+      okBox.appendChild(el("span","Không có cảnh báo nào lúc này."));
+      body.appendChild(okBox);return;
+    }
+    var list=el("ul");list.className="alerts";
+    bad.forEach(function(e){
+      var li=el("li");li.className=e.state;
+      var title=el("strong",e.site+" · "+e.edge+" ");
+      title.appendChild(stateBadge(e.state));
+      li.appendChild(title);
+      var detail=e.state==="lost"?
+        "Không thấy chi nhánh liên lạc với hệ thống ("+ageText(e.last_seen_age_s)+"). Kiểm tra điện và đường truyền tại chi nhánh.":
+        e.state==="degraded"?
+        "Đường truyền đang chậm hoặc mất gói ("+ageText(e.last_seen_age_s)+
+          (e.rtt_ms!==null&&e.rtt_ms!==undefined?"; độ trễ "+e.rtt_ms+" mili-giây":"")+
+          (e.loss_x10!==null&&e.loss_x10!==undefined?"; mất gói "+(e.loss_x10/10).toString().replace(".",",")+"%":"")+
+          "). Hệ thống vẫn giữ kết nối, nhưng thoại có thể kém rõ.":
+        "Chưa thấy chi nhánh liên lạc lần nào kể từ khi hệ thống khởi động, nên chưa biết đường truyền tốt hay xấu.";
+      li.appendChild(el("p",detail));
+      list.appendChild(li);
+    });
+    body.appendChild(list);
   }
 
   function renderStatus(data){
@@ -475,8 +559,10 @@
         "Phần dữ liệu mẫu bên dưới chỉ để xem trước giao diện."));
       body.appendChild(empty);
       announce("Chưa có chi nhánh thật nào đã đăng ký.");
+      renderAlerts(edges);
       return;
     }
+    renderAlerts(edges);
     var sites={};
     edges.forEach(function(e){sites[e.site]=true;});
     var grid=el("div");grid.className="grid";
@@ -494,11 +580,11 @@
 
     var scroll=el("div");scroll.className="table-scroll";
     scroll.style.marginTop="16px";
-    var table=el("table");
+    var table=el("table");table.className="real";
     table.appendChild(el("caption","Chi nhánh và thiết bị đã đăng ký"));
     var thead=el("thead");var hrow=el("tr");
-    ["Chi nhánh","Thiết bị","Địa chỉ trong mạng riêng"].forEach(function(h,i){
-      var th=el("th",h);th.scope="col";if(i===2){th.className="num";}
+    ["Chi nhánh","Thiết bị","Trạng thái","Địa chỉ trong mạng riêng"].forEach(function(h,i){
+      var th=el("th",h);th.scope="col";if(i===3){th.className="num";}
       hrow.appendChild(th);
     });
     thead.appendChild(hrow);table.appendChild(thead);
@@ -507,19 +593,31 @@
       var row=el("tr");
       row.appendChild(el("td",e.site));
       row.appendChild(el("td",e.edge));
+      var st=el("td");st.appendChild(stateBadge(e.state));
+      st.appendChild(el("div",ageText(e.last_seen_age_s)));
+      row.appendChild(st);
       var ip=el("td",e.overlay_ip);ip.className="num";
       row.appendChild(ip);
       tbody.appendChild(row);
     });
     table.appendChild(tbody);scroll.appendChild(table);
     body.appendChild(scroll);
+    var badCount=edges.filter(function(e){return e.state!=="ok";}).length;
     announce("Đã cập nhật trạng thái: "+Object.keys(sites).length+
-      " chi nhánh, "+edges.length+" thiết bị.");
+      " chi nhánh, "+edges.length+" thiết bị"+
+      (badCount?(", "+badCount+" cần chú ý."):", mọi chi nhánh thông suốt."));
   }
 
   function loadStatus(){
     return api("/api/status").then(renderStatus).catch(function(err){
       if(err.status===401){show("login");return;}
+      lastAlertKey="";
+      var alertsBody=document.getElementById("alerts-body");
+      alertsBody.textContent="";
+      var aEmpty=el("div");aEmpty.className="empty";
+      aEmpty.appendChild(el("strong","Chưa đọc được cảnh báo"));
+      aEmpty.appendChild(el("span","Chưa nối được tới bộ điều phối trung tâm nên không kết luận chi nhánh tốt hay xấu."));
+      alertsBody.appendChild(aEmpty);
       var body=document.getElementById("real-body");
       body.textContent="";
       var empty=el("div");empty.className="empty";
@@ -712,6 +810,12 @@
       .catch(function(err){showAlert(err.message);})
       .then(function(){busy(form,false);});
   });
+
+  setInterval(function(){
+    if(!document.getElementById("dashboard").hidden&&!document.hidden){
+      loadStatus();
+    }
+  },30000);
 
   boot();
 })();
