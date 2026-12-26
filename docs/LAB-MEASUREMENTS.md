@@ -345,3 +345,37 @@ Pilot mạng thật vẫn BLOCK.
   kênh điều khiển), khôi phục khi tiến trình đang chạy, trình duyệt
   cũ không TLS 1.3/X25519/AES-GCM, thiết bị thật, pilot mạng thật
   vẫn BLOCK.
+
+## Khôi phục khi đang chạy + đo đường dữ liệu lab (0.9.0, 2026-12-27, máy vận hành)
+
+- Khôi phục fail-closed khi đang chạy: khoá chia sẻ flock theo vai
+  controller/console, restore cần khoá độc quyền cả hai vai; lab-test
+  chứng minh restore bị chặn khi controller chạy và khi console chạy
+  (sổ/tài khoản/khoá ký không lệch byte, audit
+  `controller_restore_blocked`, hướng dẫn dừng rõ), dừng tiến trình →
+  khôi phục → enroll/report/đăng nhập còn chạy. Giới hạn: chỉ phát
+  hiện tiến trình bản 0.9.0 trở đi cùng máy/hệ file hỗ trợ flock.
+- Đo đường dữ liệu lab độc lập (data-plane-lab): UDP echo 300 gói/chiều
+  ở 100 gói/giây, payload 152 byte, LAN-LAN qua overlay WireGuard thật
+  trong namespace cách ly, trước NAT/QoS/tải nền. Kết quả lần chạy đạt trên máy vận hành:
+  branch-lan→hub-lan nhận 300/300 gói, mất gói 0%, RTT min 0,19 /
+  trung bình 0,51 / p50 0,35 / p95 1,76 / max 2,77 mili-giây, jitter
+  0,36 mili-giây; hub-lan→branch-lan nhận 300/300 gói, mất gói 0%,
+  RTT min 0,16 / trung bình 0,57 / p50 0,35 / p95 2,76 / max 3,84
+  mili-giây, jitter 0,45 mili-giây.
+  Đây là veth trong một máy lab, tách nhãn khỏi kênh điều khiển
+  MEASURE và số edge tự báo; không phải đo WAN/LAN thật, không
+  chạm/quét mạng thật.
+- Test: 74/74 (controller 35 + core 35 + edge 4), verify 9/9 PASS
+  (gồm lab đầu-cuối restore bị chặn cả hai vai), pentest lab hệ thống
+  58/58 + console 24/24, lab network namespace PASS 30/30 (failover
+  hội tụ 54 mili-giây, thoại QoS 399,32 → 0,53 mili-giây; lần chạy
+  đầu 29/30 do delta health âm khi peer re-add reset counter nhân —
+  lab sửa cách tính delta sau reset rồi chạy lại đạt 30/30), cargo
+  audit sạch 0 lỗ hổng/70 dependency.
+- Dung lượng release+strip: edge 1.385.592 B (không đổi so 0.8.0,
+  ngân sách 1.560.000 B), controller 1.583.344 → 1.587.200 B (ngân
+  sách 1.665.000 B), ngân sách không nới. SBOM giữ 70 package.
+- Chưa chứng minh: phát hiện tiến trình bản cũ đang chạy, đo WAN/LAN
+  thật, trình duyệt cũ không TLS 1.3/X25519/AES-GCM, thiết bị thật,
+  pentest độc lập ngoài đội, pilot mạng thật vẫn BLOCK.

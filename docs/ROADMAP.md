@@ -168,6 +168,16 @@ bằng chứng đo được mới sang phase sau.
   thu nhỏ bù, ngân sách cũ giữ nguyên. Chưa: đo đường dữ liệu
   overlay/WAN độc lập, khôi phục khi tiến trình đang chạy, thiết bị
   thật, pilot BLOCK.
+- [x] Khôi phục an toàn khi đang chạy + đo đường dữ liệu lab (0.9.0,
+  lab, test + verify 9/9 + pentest lab + lab-netns): khoá chia sẻ theo
+  vai controller/console giữ suốt đời tiến trình, restore lấy khoá độc
+  quyền không chờ cả hai vai, đang chạy thì fail-closed + audit
+  controller_restore_blocked + hướng dẫn dừng, lab-test chặn cả hai vai
+  rồi dừng → khôi phục → enroll/đăng nhập; data-plane-lab UDP echo
+  300 gói/chiều qua overlay WireGuard thật trong namespace cách ly,
+  RTT/jitter/mất gói kèm mẫu số tách nhãn khỏi kênh điều khiển.
+  Chưa: phát hiện tiến trình bản cũ đang chạy, đo WAN/LAN thật, thiết
+  bị thật, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

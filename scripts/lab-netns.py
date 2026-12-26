@@ -31,6 +31,10 @@ a 0700 lab temp dir as the edge key files the product requires; the temp
 dir (keys, registry, state) is deleted on cleanup, never in the repo.
 
 Proofs, each printed with real measured numbers, exit != 0 on any FAIL:
+  1b. independent data-plane lab measurement: UDP echo (300 pkt/direction
+     @ 100 pps) between the two LAN host namespaces through the real
+     WireGuard overlay, RTT/jitter/loss with sample counts, labelled
+     data-plane-lab and kept separate from control-channel numbers;
   1. isolated topology, LAN<->LAN routed ping, ip_forward, NAT masquerade
      (nft, iptables fallback) verified by traffic + rule counters + the
      source address the hub side actually sees;
@@ -107,6 +111,14 @@ WAN_B_BR = "172.16.20.2"
 WG_PORT = 51820
 WG_MTU = 1420
 VOICE_PORT = 16384
+# Independent data-plane lab measurement (section 1b): UDP echo between
+# the two LAN host namespaces through the real WireGuard overlay, kept
+# separate from control-channel MEASURE numbers and from the QoS voice
+# case. Fixed profile so runs are comparable: 300 packets/direction at
+# 100 pps, 152-byte payload (12-byte seq/timestamp header + 140 filler).
+DATA_PLANE_PORT = 16400
+DATA_PLANE_COUNT = 300
+DATA_PLANE_PPS = 100
 BIZ_PORT = 443
 BULK_PORT = 9999
 BOTTLENECK = "10mbit"
@@ -788,8 +800,55 @@ def build_topology(lab):
     return hub_pub, branch_allowed, branch_dns
 
 
+def data_plane_proof(lab):
+    """Independent data-plane lab measurement, separate from control.
+
+    UDP echo between the two LAN host namespaces, routed through the
+    real kernel WireGuard overlay (wg0 both edges), both directions,
+    before NAT/QoS/bulk so the numbers are the plain overlay path in
+    this isolated lab. This is NOT the controller MEASURE control
+    channel, NOT edge self-reported REPORT numbers, and NOT a real
+    WAN/LAN measurement: veth links inside one host, no real network
+    is touched or scanned. Every figure carries its sample count.
+    """
+    section("1b. Data-plane lab measurement: UDP echo LAN<->LAN via wg0 "
+            f"({DATA_PLANE_COUNT} pkt/direction @ {DATA_PLANE_PPS} pps, "
+            "152B payload, pre-NAT, no QoS/bulk)")
+    lab.start_server("hub-lan", ["udp-echo", str(DATA_PLANE_PORT)],
+                     "data-plane-echo-hub")
+    lab.start_server("branch-lan", ["udp-echo", str(DATA_PLANE_PORT)],
+                     "data-plane-echo-branch")
+    results = {}
+    for label, src_ns, dst_host in (
+            ("branch-lan->hub-lan", "branch-lan", HUB_LAN_HOST),
+            ("hub-lan->branch-lan", "hub-lan", BR_LAN_HOST)):
+        out = lab.helper(src_ns,
+                         ["voice-client", dst_host, str(DATA_PLANE_PORT),
+                          str(DATA_PLANE_COUNT), str(DATA_PLANE_PPS)],
+                         timeout=30).stdout.strip().splitlines()[-1]
+        v = json.loads(out)
+        results[label] = v
+        print(f"data-plane-lab {label}: sent={v['sent']} "
+              f"received={v['received']}/{v['sent']} "
+              f"loss={v['loss_pct']}% rtt_min={v['rtt_min_ms']}ms "
+              f"rtt_avg={v['rtt_avg_ms']}ms rtt_p50={v['rtt_p50_ms']}ms "
+              f"rtt_p95={v['rtt_p95_ms']}ms rtt_max={v['rtt_max_ms']}ms "
+              f"jitter={v['jitter_ms']}ms")
+        # Predeclared lab gate: at most 1% loss (<=3/300) and mean RTT
+        # under 50 ms on same-host veth; jitter is reported, not gated,
+        # because same-host scheduling noise dominates it.
+        check(f"data-plane-lab {label}: loss <=1% and avg RTT <50ms "
+              f"({v['received']}/{v['sent']} samples)",
+              v["received"] >= DATA_PLANE_COUNT * 99 // 100
+              and v["rtt_avg_ms"] is not None and v["rtt_avg_ms"] < 50
+              and v["jitter_ms"] is not None,
+              f"loss={v['loss_pct']}% avg={v['rtt_avg_ms']}ms "
+              f"p95={v['rtt_p95_ms']}ms jitter={v['jitter_ms']}ms")
+    return results
+
+
 def nat_proof(lab):
-    section("1b. NAT masquerade branch LAN -> hub (nft, iptables fallback)")
+    section("1c. NAT masquerade branch LAN -> hub (nft, iptables fallback)")
     lab.start_server("hub-lan", ["udp-echo", str(VOICE_PORT)], "udp-echo")
     src = json.loads(lab.helper("branch-lan",
                                 ["udp-src-check", HUB_LAN_HOST, str(VOICE_PORT)]
@@ -1041,6 +1100,7 @@ def main():
     lab = Lab()
     try:
         hub_pub, branch_allowed, branch_dns = build_topology(lab)
+        data_plane = data_plane_proof(lab)
         nat_engine = nat_proof(lab)
         section("5. Health before failover/QoS traffic (genetlink GET_DEVICE)")
         before = health(lab, "before")
@@ -1050,8 +1110,15 @@ def main():
         section("5b. Health after all traffic")
         after = health(lab, "after")
         for ns in ("hub", "branch"):
+            # Failover re-adds the branch peer, which resets its kernel
+            # rx/tx counters; a counter that went backwards means the
+            # delta is the post-reset total, not a negative number.
             d_rx = after[ns]["rx_bytes"] - before[ns]["rx_bytes"]
+            if d_rx < 0:
+                d_rx = after[ns]["rx_bytes"]
             d_tx = after[ns]["tx_bytes"] - before[ns]["tx_bytes"]
+            if d_tx < 0:
+                d_tx = after[ns]["tx_bytes"]
             hs = after[ns].get("last_handshake", 0)
             age = int(time.time() - hs) if hs else None
             # The verdict is the product's, not a hardcoded condition:
@@ -1073,6 +1140,12 @@ def main():
               f"p95={no_qos['rtt_p95_ms']}ms loss={no_qos['loss_pct']}%")
         print(f"voice QoS    : avg={with_qos['rtt_avg_ms']}ms "
               f"p95={with_qos['rtt_p95_ms']}ms loss={with_qos['loss_pct']}%")
+        for label, v in data_plane.items():
+            print(f"data-plane-lab {label}: received={v['received']}/"
+                  f"{v['sent']} loss={v['loss_pct']}% "
+                  f"rtt_avg={v['rtt_avg_ms']}ms rtt_p95={v['rtt_p95_ms']}ms "
+                  f"jitter={v['jitter_ms']}ms (UDP echo LAN<->LAN via wg0, "
+                  f"isolated netns, not control channel, not real WAN)")
     except Exception as exc:  # noqa: BLE001 - lab must report, then clean up
         check(f"lab completed without exception ({type(exc).__name__})", False, str(exc))
     finally:
@@ -1238,20 +1311,30 @@ def cmd_voice_client(host, port, count, pps):
                     data, _addr = s.recvfrom(65535)
                     rseq, _ts = struct.unpack_from("!Id", data, 0)
                     if rseq in sent_at:
-                        rtts.append((time.monotonic() - sent_at.pop(rseq)) * 1000)
+                        rtts.append((rseq,
+                                     (time.monotonic()
+                                      - sent_at.pop(rseq)) * 1000))
             except BlockingIOError:
                 pass
         if seq >= count and not sent_at:
             break
-    rtts.sort()
     received = len(rtts)
+    # Jitter = mean absolute difference of successive RTTs in sequence
+    # order (not arrival order), so reordering does not inflate it.
+    by_seq = [rtt for _seq, rtt in sorted(rtts)]
+    jitter = (sum(abs(b - a) for a, b in zip(by_seq, by_seq[1:]))
+              / (len(by_seq) - 1)) if len(by_seq) > 1 else None
+    ordered = sorted(by_seq)
     print(json.dumps({
         "sent": count, "received": received,
         "loss_pct": round(100.0 * (count - received) / count, 2),
-        "rtt_avg_ms": round(sum(rtts) / received, 2) if received else None,
-        "rtt_p95_ms": round(rtts[min(received - 1, int(received * 0.95))], 2)
+        "rtt_min_ms": round(ordered[0], 2) if received else None,
+        "rtt_avg_ms": round(sum(ordered) / received, 2) if received else None,
+        "rtt_p50_ms": round(ordered[received // 2], 2) if received else None,
+        "rtt_p95_ms": round(ordered[min(received - 1, int(received * 0.95))], 2)
         if received else None,
-        "rtt_max_ms": round(rtts[-1], 2) if received else None,
+        "rtt_max_ms": round(ordered[-1], 2) if received else None,
+        "jitter_ms": round(jitter, 2) if jitter is not None else None,
     }))
 
 

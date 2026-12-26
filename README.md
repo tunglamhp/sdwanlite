@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.8.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.9.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.8.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.9.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -104,12 +104,19 @@ Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUR
   và khoá, manifest SHA-256 từng thành phần + checksum toàn gói trong
   phần rõ; khôi phục kiểm chứng trước/sau, ghi nguyên tử, lỗi thì quay
   về trạng thái trước. Gói cũ chưa mã hoá vẫn khôi phục được kèm cảnh
-  báo. Mất mật khẩu là không khôi phục được gói.
+  báo. Mất mật khẩu là không khôi phục được gói. Khôi phục khi
+  controller/console cùng sổ đang chạy bị từ chối fail-closed qua khoá
+  đang chạy theo vai (audit ghi vết bị chặn, chưa chạm thành phần nào)
+  kèm hướng dẫn dừng tiến trình rồi chạy lại; tiến trình bản cũ vẫn
+  phải dừng thủ công.
 - **Đo độc lập từ controller** — ngoài số đo thiết bị tự báo (REPORT),
   controller tự đo kênh điều khiển tới thiết bị bằng thử thách echo xác
   thực qua mTLS (`sdwan-edge measure`), ghi lịch sử tách nhãn nguồn
   "Controller tự đo"/"Edge tự báo" trên console. Đây là số đo kênh điều
-  khiển, chưa phải đo đường dữ liệu.
+  khiển; đường dữ liệu được đo riêng trong lab cách ly (UDP echo giữa
+  hai LAN namespace qua overlay WireGuard thật, nhãn data-plane-lab,
+  RTT/jitter/mất gói kèm mẫu số ở docs/LAB-MEASUREMENTS.md) — số lab
+  trong một máy, chưa phải đo WAN thật.
 - **Xoay/thu hồi khoá ký cấu hình** — edge giữ sổ neo tin cậy bền, chỉ
   nhận khoá mới qua tuyên bố do khoá cũ ký; khoá đã thu hồi bị từ chối
   kể cả rollback. Khôi phục admin duy nhất qua truy cập file máy chủ
@@ -146,7 +153,7 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.8.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.9.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    mạng site (LAN/MTU/DNS) trong gói ký số với health-check ngữ nghĩa và
    `wg0.conf` do edge sinh, console TLS tích hợp đăng nhập/phân quyền
@@ -157,8 +164,10 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    lượng đường bền 30 ngày + báo cáo SLA 7 ngày kèm mẫu số trên console
    (dữ liệu mẫu tách nhãn riêng), sao lưu mã hoá AES-256-GCM/Argon2id +
    khôi phục controller một file có manifest checksum + kiểm chứng
-   trước/sau + rollback khi lỗi, đo độc lập từ controller qua echo xác
-   thực mTLS tách nhãn nguồn đo, rà advisory
+   trước/sau + rollback khi lỗi + từ chối khôi phục khi tiến trình
+   đang chạy, đo độc lập từ controller qua echo xác thực mTLS tách
+   nhãn nguồn đo + đo đường dữ liệu lab data-plane-lab qua overlay
+   WireGuard trong namespace cách ly, rà advisory
    dependency bằng cargo audit (đã vá RUSTSEC-2026-0620, CI rà mỗi
    PR/push) + cross-build ARM64 trên CI, và overlay/QoS áp lên interface thật
    trong lab cách ly (network namespace: controller phát gói ký SITE,
@@ -166,7 +175,7 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    DNS qua tunnel, đa WAN giả lập failover, QoS 3 lớp đo thật bằng chính
    script `sdwan-edge qos-script` + fwmark nft và health-check
    `sdwan-edge health` của sản phẩm — `scripts/lab-netns.sh`, lần chạy
-   tích hợp trên máy vận hành PASS 28/28 cả hai lần chạy, số đo ở
+   tích hợp trên máy vận hành PASS 30/30, số đo ở
    docs/LAB-MEASUREMENTS.md).
 2. **Tiếp theo:** mỗi thay đổi qua cổng kiểm chứng 9 bước
    (`scripts/verify.sh`) + pentest lab + lab cách ly, chạy cả trên CI

@@ -149,8 +149,21 @@
   ghi nguyên tử + kiểm chứng sau + rollback về ảnh chụp khi lỗi, audit
   `controller_backup`/`controller_restore`, log không chứa secret.
   Trần gói 16 MiB (mỗi thành phần 8 MiB). Seen/lịch sử hỏng bị loại
-  khỏi gói kèm cảnh báo; sổ/tài khoản/khoá hỏng chặn sao lưu. Dừng
-  controller/console trước khi khôi phục.
+  khỏi gói kèm cảnh báo; sổ/tài khoản/khoá hỏng chặn sao lưu.
+- Khôi phục khi đang chạy (0.9.0): controller/console giữ khoá chia sẻ
+  flock `<store>.<vai>.running.lock` 0600 suốt đời tiến trình, lấy
+  trước khi nạp trạng thái bộ nhớ; restore cần khoá độc quyền không
+  chờ trên cả hai file, giữ tới khi ghi audit xong. Còn tiến trình
+  cùng sổ đang chạy là fail-closed: chưa chạm thành phần nào, thông
+  điệp nêu vai đang chạy + hướng dẫn dừng rồi chạy lại, audit
+  `controller_restore_blocked` (chỉ thêm dòng audit). Khởi động giữa
+  khôi phục chờ khoá chia sẻ rồi mới nạp trạng thái đã khôi phục;
+  crash/kill tự nhả flock, không chặn oan vì file cũ. Giới hạn: chỉ
+  tiến trình bản 0.9.0 trở đi trên cùng máy/hệ file hỗ trợ flock;
+  tiến trình bản cũ đang chạy không bị phát hiện, vẫn phải dừng thủ
+  công trước khi khôi phục. Đo đường dữ liệu data-plane-lab là số đo
+  lab namespace cách ly (UDP echo LAN-LAN qua overlay WireGuard), tách
+  nhãn khỏi kênh điều khiển MEASURE, không phải đo WAN thật.
 - Sao lưu mã hoá (0.8.0): gói mới bản 2 mã hoá AES-256-GCM (ring)
   toàn bộ gói rõ, khoá Argon2id m=64 MiB/t=3/p=1, muối/nonce ngẫu
   nhiên /dev/urandom, header (phiên bản/tham số/muối/nonce) là AAD;

@@ -730,6 +730,23 @@ grep -q 'controller_backup.*backup-encrypted' "$STORE.audit.log"
 if grep -q 'LAB-backup-pass-123' "$STORE.audit.log"; then
   echo "FAIL: audit lộ mật khẩu sao lưu" >&2; exit 1
 fi
+# Khôi phục khi controller đang chạy: fail-closed qua khoá đang chạy,
+# hướng dẫn rõ, sổ/tài khoản/khoá ký không lệch một byte, audit ghi vết
+# bị chặn. (Controller giữ trạng thái bộ nhớ nên ghi đè lúc này là lệch.)
+REG_SHA_RUNNING="$(sha256sum "$STORE" | awk '{print $1}')"
+AUTH_SHA_RUNNING="$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')"
+SIGN_SHA_RUNNING="$(sha256sum "$STORE.signing.key" | awk '{print $1}')"
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup.bin" >"$TMP/restore-running.out" 2>&1; then
+  echo "FAIL: restore khi controller đang chạy vẫn được" >&2; exit 1
+fi
+grep -q 'controller đang chạy' "$TMP/restore-running.out"
+grep -q 'dừng controller/console' "$TMP/restore-running.out"
+test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_RUNNING"
+test "$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')" = "$AUTH_SHA_RUNNING"
+test "$(sha256sum "$STORE.signing.key" | awk '{print $1}')" = "$SIGN_SHA_RUNNING"
+grep -q 'controller_restore_blocked.*blocked-running' "$STORE.audit.log"
+test "$(stat -c %a "$STORE.controller.running.lock")" = 600
+echo "restore blocked while controller running lab ok"
 # Gói bị sửa một byte: verify + restore đều từ chối, sổ không đổi.
 cp "$TMP/backup.bin" "$TMP/backup-tampered.bin"
 python3 - "$TMP/backup-tampered.bin" <<'PYEOF'
@@ -765,6 +782,22 @@ AUTH_SHA="$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')"
 HIST_SHA="$(sha256sum "$STORE.history.tsv" | awk '{print $1}')"
 SIGN_SHA="$(sha256sum "$STORE.signing.key" | awk '{print $1}')"
 kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+# Controller đã dừng nhưng console cùng sổ đang chạy: restore vẫn bị
+# chặn fail-closed (console giữ tài khoản/phiên trong bộ nhớ), sổ
+# không đổi; dừng console xong mới khôi phục được ở bước dưới.
+./target/debug/sdwan-controller console "$STORE" "127.0.0.1:$CONSOLE2_PORT" --http >"$TMP/console-restore-block.log" 2>&1 &
+CONSOLE2_PID=$!
+for _ in $(seq 1 50); do grep -q 'console' "$TMP/console-restore-block.log" && break; sleep 0.2; done
+sleep 0.5
+if SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup.bin" >"$TMP/restore-console-running.out" 2>&1; then
+  echo "FAIL: restore khi console đang chạy vẫn được" >&2; exit 1
+fi
+grep -q 'console đang chạy' "$TMP/restore-console-running.out"
+test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
+grep -q 'controller_restore_blocked.*blocked-running' "$STORE.audit.log"
+kill $CONSOLE2_PID; wait $CONSOLE2_PID 2>/dev/null || true
+CONSOLE2_PID=""
+echo "restore blocked while console running lab ok"
 echo hong >"$STORE"
 rm "$STORE.auth.tsv" "$STORE.history.tsv" "$STORE.signing.key"
 echo "rac-khong-duoc-con" >>"$STORE.audit.log"
