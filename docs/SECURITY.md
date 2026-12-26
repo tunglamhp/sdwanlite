@@ -111,6 +111,9 @@
 - Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
   `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
   mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc
-  lập ngoài đội.
+  lập ngoài đội. CI của repo (`.github/workflows/ci.yml`, quyền chỉ
+  đọc, không secret) chạy cùng cổng verify 9 bước + pentest lab trên
+  mỗi PR và mỗi lần đẩy lên `main`; CI xanh không thay pentest độc
+  lập hay kiểm chứng trên máy vận hành.
 - Chưa chứng minh: áp overlay thật lên interface, health-check lưu
   lượng thật, thiết bị/mạng thật, pháp lý dữ liệu.

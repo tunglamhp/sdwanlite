@@ -127,11 +127,14 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    console TLS tích hợp đăng nhập/phân quyền admin/chỉ xem + audit log,
    pentest lab nội bộ theo Rules of Engagement.
-2. **Tiếp theo:** pilot một chi nhánh thật — chỉ khi được phê duyệt riêng,
-   có kế hoạch rollback, áp overlay lên interface thật được chứng minh và
-   kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện vẫn
-   bị chặn (BLOCK) chờ các điều kiện đó.
-3. **Sau pilot:** mở rộng theo số đo thật.
+2. **Tiếp theo:** Phase 3 dễ dùng (console tiếng đời thường, trợ năng,
+   đo bước/thời gian tác vụ) rồi mở rộng tính năng trong ngân sách
+   dung lượng. Mỗi thay đổi qua cổng kiểm chứng 9 bước
+   (`scripts/verify.sh`) + pentest lab, chạy cả trên CI của repo.
+3. **Pilot một chi nhánh thật:** chỉ khi được phê duyệt riêng, có kế
+   hoạch rollback, áp overlay lên interface thật được chứng minh và
+   kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện
+   vẫn bị chặn (BLOCK) chờ các điều kiện đó.
 
 Chi tiết kèm bằng chứng từng mục: [docs/ROADMAP.md](docs/ROADMAP.md).
 Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).

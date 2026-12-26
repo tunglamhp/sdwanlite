@@ -4,11 +4,10 @@
 159.0.8154.6) từ console thật của controller: khởi động console với sổ đăng
 ký lab hai site (hub, branch-a), tạo admin bằng mã thiết lập một lần, tạo
 thêm tài khoản chỉ xem, đăng nhập bằng chính form trên giao diện rồi chụp.
-Ảnh lưu trong cây làm việc tại `docs/screenshots/` (8 ảnh, tổng 552026
-byte sau khi nén bảng màu): màn đăng nhập + bảng điều khiển sau đăng nhập,
-desktop 1280px + điện thoại 390px, sáng + tối. Ảnh PNG không đẩy lên GitHub
-trong vòng này vì đường đẩy hiện tại chỉ nhận file văn bản UTF-8; ảnh vẫn
-là bằng chứng kèm hồ sơ lab. Endpoint và phân quyền được kiểm riêng trong
+Ảnh lưu tại `docs/screenshots/` (8 ảnh, tổng 552026 byte sau khi
+nén bảng màu, đã vào repo cùng vòng tích hợp Phase 2 vào `main`
+2026-12-26): màn đăng nhập + bảng điều khiển sau đăng nhập, desktop
+1280px + điện thoại 390px, sáng + tối. Endpoint và phân quyền được kiểm riêng trong
 `scripts/lab-test.sh`.
 
 | # | Điểm kiểm | Kết quả | Đã sửa |

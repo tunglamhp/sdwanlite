@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Ngân sách dung lượng binary release đã strip (Phase 1 thu nhỏ 2026-12-26;
-# số đo thật edge 1.458.528 B, controller 1.553.768 B, ngân sách chừa
+# Ngân sách dung lượng binary release đã strip (ngân sách đặt ở Phase 1
+# thu nhỏ 2026-12-26, giữ nguyên qua Phase 2; số đo Phase 2 edge
+# 1.500.512 B, controller 1.601.920 B, ngân sách chừa
 # khoảng 7% biên — xem docs/LAB-MEASUREMENTS.md).
 # Vượt ngân sách là FAIL như lỗi chức năng; không hy sinh bảo mật/dễ dùng
 # để nhỏ — muốn nới ngân sách phải ghi lý do + số đo vào docs/ROADMAP.md.

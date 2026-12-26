@@ -38,9 +38,16 @@ Phase 2 an toàn, vẫn là bản lab, chưa pilot mạng thật.
 - Vòng sửa QC độc lập Phase 2 (2026-12-26): revoke khoá ký purge luôn
   `.prev` còn sót (rollback sau revoke không hồi sinh khoá cũ), audit
   thao tác nhạy cảm fail-closed, sổ cụt fail-closed, neo tin cậy đúng
-  một khoá active, ngân sách dung lượng luôn build trước khi đo, CI
-  verify đồng bộ vào cây. Bằng chứng: test 50/0, verify 9/9, LAB PASS,
+  một khoá active, ngân sách dung lượng luôn build trước khi đo.
+  Bằng chứng: test 50/0, verify 9/9, LAB PASS,
   pentest-lab 20/20 + console 23/23 trên máy vận hành.
+
+- Tích hợp vào nhánh chính + CI thật (2026-12-26): Phase 2 vào
+  `main`; workflow CI cũ của cây trước (hỏng thụt lề, job trỏ thư
+  mục/script không còn tồn tại, mọi lần chạy fail 0 giây không job)
+  được thay bằng CI chạy `scripts/verify.sh` 9 bước +
+  `scripts/pentest-lab.sh`, quyền chỉ đọc, không secret. Kết quả
+  chạy thật xem ở tab Actions; không tuyên bố xanh trong tài liệu.
 
 Chưa có / chưa chứng minh: pentest độc lập ngoài đội, pháp lý dữ liệu,
 áp overlay/QoS lên interface thật, pilot mạng thật (vẫn BLOCK).
