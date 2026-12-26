@@ -120,10 +120,20 @@ bằng chứng đo được mới sang phase sau.
   docs/LAB-MEASUREMENTS.md mục Phase 4, test core/edge. Dung lượng
   Phase 4 release+strip edge 1.508.768 B, controller 1.606.336 B;
   ngân sách giữ nguyên edge tối đa 1.560.000 B, controller tối đa
-  1.665.000 B. Chưa: tích hợp bản dựng cấu hình site-to-site vào
-  controller/edge, interface/thiết bị chi nhánh thật, NAT traversal
-  Internet thật, pilot mạng thật vẫn BLOCK chờ phê duyệt riêng +
-  pentest độc lập.
+  1.665.000 B. Tích hợp bản dựng site-to-site vào controller/edge đã
+  làm ở đợt 0.5.0 dưới đây. Chưa: interface/thiết bị chi nhánh thật,
+  NAT traversal Internet thật, pilot mạng thật vẫn BLOCK chờ phê duyệt
+  riêng + pentest độc lập.
+- [x] Tích hợp mạng site vào controller/edge (0.5.0, lab, test +
+  verify 9/9 + pentest lab + lab network namespace): khai LAN/MTU/DNS
+  từng site qua CLI máy chủ có audit, dòng SITE trong gói ký số,
+  health-check ngữ nghĩa toàn phần (thiếu/thừa/chồng LAN bị rollback
+  giữ nguyên), edge sinh `wg0.conf` đầy đủ, gói cũ không SITE tương
+  thích ngược dạng overlay; lab netns đi chính đường controller phát
+  gói ký → edge áp → sinh cấu hình → dựng interface, PASS 28/28 trên
+  máy vận hành (handshake 0,11 s, failover 61 ms, thoại 399,83 →
+  0,58 ms). Dung lượng edge 1.530.688 B, controller 1.635.456 B trong
+  ngân sách. Chưa: thiết bị thật, nhiều edge chung site, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.4.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.5.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.4.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.5.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -44,11 +44,13 @@ phần đời thường.
   chi nhánh.
 - **Mạng riêng mã hoá WireGuard** — chi nhánh nối về nhau qua đường hầm mã
   hoá, địa chỉ trong mạng riêng cấp tự động. Cấu hình site-to-site đầy đủ
-  (LAN hai phía trong AllowedIPs, MTU, DNS) hiện mới có ở `sdwan-core`
-  kèm test, chưa tích hợp vào controller/edge để cấp phát; lab cách ly
-  dựng topology bằng netlink viết tay theo cùng thông số đó (LAN, MTU
-  1420, AllowedIPs) chứ không chạy bản dựng cấu hình của sản phẩm. Áp lên
-  interface thật của thiết bị chi nhánh chưa được chứng minh.
+  (LAN hai phía trong AllowedIPs, MTU, DNS) đã tích hợp vào
+  controller/edge: quản trị viên khai mạng từng site
+  (`set-site-network`), gói cấu hình ký số mang dòng SITE, edge kiểm chữ
+  ký + health-check ngữ nghĩa rồi sinh `wg0.conf` đầy đủ; gói cũ không
+  mạng site vẫn áp dạng overlay. Lab cách ly dựng interface từ chính
+  `wg0.conf` đã áp đó. Áp lên interface thật của thiết bị chi nhánh chưa
+  được chứng minh.
 - **Đo đường liên tục** — độ trễ, độ rung (jitter), mất gói được đo và làm
   mượt chống nhiễu trước khi quyết định.
 - **Tự chọn đường, chống dao động** — chuyển ngay khi đường hỏng hoặc vi
@@ -131,18 +133,19 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.4.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.5.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
-   console TLS tích hợp đăng nhập/phân quyền admin/chỉ xem + audit log,
-   console dễ dùng + trợ năng, pentest lab nội bộ theo Rules of
-   Engagement, và overlay/QoS áp lên interface thật trong lab cách ly
-   (network namespace: WireGuard site-to-site LAN hai phía, NAT, DNS qua
-   tunnel, đa WAN giả lập failover, QoS 3 lớp đo thật bằng chính script
-   `sdwan-edge qos-script` + fwmark nft và health-check
-   `sdwan-edge health` của sản phẩm — `scripts/lab-netns.sh`, tổng 6 lần
-   chạy thật trên máy vận hành, lần mới nhất PASS 24/24, số đo ở
-   docs/LAB-MEASUREMENTS.md; topology lab dựng tay theo cùng thông số,
-   bản dựng cấu hình site-to-site ở core chưa tích hợp controller/edge).
+   mạng site (LAN/MTU/DNS) trong gói ký số với health-check ngữ nghĩa và
+   `wg0.conf` do edge sinh, console TLS tích hợp đăng nhập/phân quyền
+   admin/chỉ xem + audit log, console dễ dùng + trợ năng, pentest lab nội
+   bộ theo Rules of Engagement, và overlay/QoS áp lên interface thật
+   trong lab cách ly (network namespace: controller phát gói ký SITE,
+   edge áp + sinh cấu hình, interface dựng từ chính cấu hình đó, NAT,
+   DNS qua tunnel, đa WAN giả lập failover, QoS 3 lớp đo thật bằng chính
+   script `sdwan-edge qos-script` + fwmark nft và health-check
+   `sdwan-edge health` của sản phẩm — `scripts/lab-netns.sh`, lần chạy
+   tích hợp trên máy vận hành PASS 28/28 cả hai lần chạy, số đo ở
+   docs/LAB-MEASUREMENTS.md).
 2. **Tiếp theo:** mỗi thay đổi qua cổng kiểm chứng 9 bước
    (`scripts/verify.sh`) + pentest lab + lab cách ly, chạy cả trên CI
    của repo; pilot thật vẫn chờ phê duyệt riêng ở mục 3.
@@ -157,7 +160,7 @@ Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).
 ## Cấu trúc mã nguồn
 
 - `crates/core` — mô hình đường truyền, chấm điểm chất lượng, chọn đường
-- `crates/edge` — agent tại chi nhánh: đo đường, đăng ký, sinh cấu hình overlay
+- `crates/edge` — agent tại chi nhánh: đo đường, đăng ký, áp gói ký và sinh cấu hình WireGuard site-to-site
 - `crates/controller` — bộ điều phối trung tâm và console lab có đăng nhập
 - `assets/` — logo và favicon tự vẽ
 - `docs/` — kiến trúc, số đo lab, lộ trình, bảo mật

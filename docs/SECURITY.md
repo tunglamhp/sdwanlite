@@ -78,6 +78,14 @@
   nghiêm ngặt (`verify_strict`), gói sai chữ ký/sai người nhận/hạ cấp/
   vượt trần 256 KiB bị từ chối; áp nguyên tử, health-check thất bại tự
   rollback, mốc phiên bản cao nhất không hạ kể cả khi rollback thủ công.
+- Mạng site trong gói ký (lab đã chứng minh): dòng SITE (LAN/MTU/DNS
+  từng site) nằm trong nội dung ký nên sửa LAN sau ký bị chặn; khai mạng
+  qua file máy chủ có audit fail-closed, LAN chồng site khác/overlay/
+  dải đặc biệt bị từ chối khi khai và khi nạp sổ. Edge health-check ngữ
+  nghĩa toàn phần trước commit: SITE thiếu/thừa so với peer, LAN chồng
+  nhau, AllowedIPs/endpoint/MTU/DNS lệch gói đều rollback giữ nguyên
+  bản đang chạy và `wg0.conf` (0600, chứa khoá riêng của chính edge).
+  Gói cũ không SITE áp dạng overlay; khai một phần không áp nửa vời.
 - Xoay/thu hồi khoá ký (lab đã chứng minh): `rotate-signing-key` giữ
   khoá cũ dự phòng `.prev` (0600) để rollback bằng
   `rollback-signing-key`, `purge-previous-signing-key` xoá dự phòng khi
@@ -95,7 +103,8 @@
   cả rollback). Cần khởi động lại controller để dùng khoá mới. Thu hồi
   cục bộ qua `trust-revoke`, không thu hồi được khoá active cuối cùng.
 - Sổ đăng ký validate ngữ nghĩa khi nạp (fail-closed): tên/khoá/vân
-  tay/endpoint dạng chuẩn, IP overlay dạng chuẩn trong dải, không trùng
+  tay/endpoint dạng chuẩn, IP overlay dạng chuẩn trong dải, mạng site
+  (LAN/MTU/DNS) dạng chuẩn không chồng nhau, không trùng
   site/edge/IP/khoá/vân tay/mã chờ, thứ tự mục cố định; sổ cụt thiếu
   `#codes`/`#config-version`/số phiên bản bị từ chối (file rỗng khởi
   tạo lần đầu vẫn hợp lệ). Sổ neo tin cậy của edge ép đúng một khoá
@@ -115,5 +124,6 @@
   đọc, không secret) chạy cùng cổng verify 9 bước + pentest lab trên
   mỗi PR và mỗi lần đẩy lên `main`; CI xanh không thay pentest độc
   lập hay kiểm chứng trên máy vận hành.
-- Chưa chứng minh: áp overlay thật lên interface, health-check lưu
-  lượng thật, thiết bị/mạng thật, pháp lý dữ liệu.
+- Chưa chứng minh: áp overlay lên interface/thiết bị chi nhánh thật
+  (lab namespace cách ly đã chứng minh), health-check lưu lượng thật
+  ngoài lab, pháp lý dữ liệu.

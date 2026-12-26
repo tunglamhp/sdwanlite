@@ -18,9 +18,17 @@ Topology (all isolated, no host interface is ever touched):
 
 There is no `wg` tool on the lab host, so WireGuard is configured through
 the kernel generic-netlink API (WG_CMD_SET_DEVICE / WG_CMD_GET_DEVICE)
-with a stdlib socket. Keys are generated in memory (X25519 via
-`cryptography`, openssl fallback), passed to the in-namespace helper over
-stdin, and never written to disk or the repo.
+with a stdlib socket. Provisioning runs the real product path end to end:
+the release controller issues one-time codes, both edges enroll over
+mTLS, the admin declares each site network (LAN/MTU/DNS) with
+`set-site-network`, the controller signs a config bundle carrying SITE
+lines, each edge verifies + health-checks + applies it and renders
+`<state>/wg0.conf`; this lab then builds wg0 in each namespace from that
+rendered file verbatim (address, MTU, listen port, peer key, AllowedIPs,
+endpoint, keepalive, routes from AllowedIPs). Keys are generated in
+memory (X25519 via `cryptography`, openssl fallback) and written only to
+a 0700 lab temp dir as the edge key files the product requires; the temp
+dir (keys, registry, state) is deleted on cleanup, never in the repo.
 
 Proofs, each printed with real measured numbers, exit != 0 on any FAIL:
   1. isolated topology, LAN<->LAN routed ping, ip_forward, NAT masquerade
@@ -44,13 +52,15 @@ unprivileged user, and an identity-mapped "0 0 1" user namespace are all
 refused. Only a mapped unprivileged user namespace (`unshare -rn`, where
 inside-uid 0 maps to a non-zero host uid) may run any of this file.
 
-Topology note: the namespaces/interfaces/routes here are built by hand
-over netlink/iproute2 using the same parameters the product renders
-(LANs, MTU 1420, AllowedIPs = overlay /32 + peer LAN). The product's
-render_site_wireguard_config currently lives in sdwan-core with tests
-and is NOT yet integrated into controller/edge provisioning; this lab
-does not claim otherwise. What the lab does run from the product binary
-is qos-script and health, verbatim.
+Topology note: the physical scaffolding (veth WAN/LAN links, LAN gateway
+addresses, NAT rule, nft fwmark assignment, and the failover endpoint
+switch) is still lab scaffolding over netlink/iproute2. Everything that
+defines the tunnel itself -- overlay addresses, site LANs, MTU, DNS,
+AllowedIPs, endpoint, keys -- comes from the signed bundle the product
+issued and the wg0.conf each edge rendered from it, not from hand-built
+parameters. The failover endpoint switch is a lab netlink update of the
+rendered peer, not a controller re-provision; the lab does not claim
+otherwise. QoS and health also run verbatim from the product binary.
 """
 
 import base64
@@ -59,11 +69,14 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 SELF = os.path.abspath(__file__)
@@ -74,6 +87,10 @@ EDGE_BIN = os.environ.get(
     "SDWAN_EDGE_BIN",
     os.path.join(os.path.dirname(os.path.dirname(SELF)),
                  "target", "release", "sdwan-edge"))
+CONTROLLER_BIN = os.environ.get(
+    "SDWAN_CONTROLLER_BIN",
+    os.path.join(os.path.dirname(os.path.dirname(SELF)),
+                 "target", "release", "sdwan-controller"))
 
 HUB_WG = "10.77.0.1"
 BR_WG = "10.77.0.2"
@@ -378,6 +395,8 @@ class Lab:
     def __init__(self):
         self.holders = {}      # name -> pid (process holding the netns)
         self.children = []     # Popen servers/clients to reap
+        self.tmpdir = None     # provisioning temp dir (keys/state), deleted
+        self.controller = None  # controller Popen during provisioning
 
     def spawn_holder(self, name):
         rfd, wfd = os.pipe()
@@ -472,6 +491,16 @@ class Lab:
             except ChildProcessError:
                 pass
         self.holders.clear()
+        if self.controller is not None and self.controller.poll() is None:
+            self.controller.terminate()
+            try:
+                self.controller.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.controller.kill()
+        self.controller = None
+        if self.tmpdir:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.tmpdir = None
 
 
 def veth_pair(lab, tmp_a, ns_a, name_a, addr_a, tmp_b, ns_b, name_b, addr_b):
@@ -492,6 +521,176 @@ def sysctl_ns(lab, ns, key, value):
 def sysctl_read(lab, ns, key):
     return lab.run(ns, ["cat", f"/proc/sys/{key.replace('.', '/')}"]).stdout.strip()
 
+
+# --------------------------------------------------------------------------
+# Product provisioning: controller -> signed bundle (SITE) -> edge apply
+# -> rendered wg0.conf. The tunnel parameters below come from that file.
+# --------------------------------------------------------------------------
+def _product(argv, env_extra=None, check_rc=True):
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(argv, capture_output=True, text=True,
+                          timeout=60, env=env)
+    if check_rc and proc.returncode != 0:
+        raise LabError(f"{argv[0]} {' '.join(argv[1:3])}... rc="
+                       f"{proc.returncode}: "
+                       f"{proc.stderr.strip() or proc.stdout.strip()}")
+    return proc
+
+
+def _write_secret(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+
+
+def parse_wg_conf(text):
+    """Parse the edge-rendered wg0.conf into interface + peers dicts."""
+    interface, peers, current = {}, [], None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "[Interface]":
+            current = interface
+        elif line == "[Peer]":
+            current = {}
+            peers.append(current)
+        elif "=" in line and current is not None:
+            key, value = line.split("=", 1)
+            current[key.strip()] = value.strip()
+    return {"interface": interface, "peers": peers}
+
+
+def provision_via_controller(lab):
+    """Run the real provisioning path; return {ns: parsed wg0.conf}.
+
+    Controller on loopback in the orchestrator namespace; hub enrolls
+    with its wan-a endpoint, branch without. Site networks are declared
+    before CONFIG so the signed bundle carries SITE lines; each edge
+    applies the bundle (signature + semantic health) and renders
+    wg0.conf, which is parsed here and used verbatim for wg0 setup.
+    """
+    section("0. Product provisioning: controller -> signed SITE bundle "
+            "-> edge apply -> wg0.conf")
+    lab.ip(None, "link", "set", "dev", "lo", "up", check_rc=False)
+    tmp = tempfile.mkdtemp(prefix="sdwan-lab-netns-")
+    os.chmod(tmp, 0o700)
+    lab.tmpdir = tmp
+    store = os.path.join(tmp, "registry.tsv")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    ctrl_addr = f"127.0.0.1:{port}"
+    log_path = os.path.join(tmp, "controller.log")
+    with open(log_path, "w") as log:
+        lab.controller = subprocess.Popen(
+            [CONTROLLER_BIN, ctrl_addr, store],
+            stdout=log, stderr=subprocess.STDOUT, text=True)
+    pin = pubkey = None
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        with open(log_path) as fh:
+            text = fh.read()
+        m = re.search(r"cert-sha256 ([0-9a-f]{64})", text)
+        k = re.search(r"config-pubkey ([0-9a-f]{64})", text)
+        if m and k:
+            pin, pubkey = m.group(1), k.group(1)
+            break
+        if lab.controller.poll() is not None:
+            raise LabError(f"controller exited early: {text.strip()}")
+        time.sleep(0.1)
+    if not pin:
+        raise LabError("controller did not print cert fingerprint")
+
+    keys = {}
+    for ns in ("hub", "branch"):
+        priv, _pub, src = gen_x25519()
+        key_file = os.path.join(tmp, f"{ns}.wg.key")
+        _write_secret(key_file, base64.b64encode(priv).decode() + "\n")
+        keys[ns] = key_file
+    print(f"X25519 keys generated via {src}; edge key files in 0700 lab "
+          f"temp dir (deleted on cleanup)")
+
+    # Declare site networks (LAN/MTU/DNS) through the admin CLI.
+    for site, lan, mtu, dns in (
+            ("hub", HUB_LAN_NET, str(WG_MTU), HUB_LAN_HOST),
+            ("branch", BR_LAN_NET, str(WG_MTU), HUB_LAN_HOST)):
+        _product([CONTROLLER_BIN, "set-site-network", store, site, lan,
+                  mtu, dns])
+    listing = _product([CONTROLLER_BIN, "list-site-networks",
+                        store]).stdout
+    check("controller site networks declared (hub+branch LAN/MTU/DNS)",
+          f"SITE hub {HUB_LAN_NET} {WG_MTU} {HUB_LAN_HOST}" in listing
+          and f"SITE branch {BR_LAN_NET} {WG_MTU} {HUB_LAN_HOST}" in listing,
+          listing.strip().replace("\n", "; "))
+
+    # Enroll both edges first: a bundle applied before the peer enrolls
+    # would carry a SITE line with no matching peer and health-check
+    # rightly refuses it (all-or-nothing site networks).
+    enroll_out = {}
+    for ns, endpoint in (("hub", f"{WAN_A_HUB}:{WG_PORT}"),
+                         ("branch", None)):
+        code = _product([CONTROLLER_BIN, "issue-code", store, ns,
+                         "edge-1"]).stdout.strip()
+        pub = _product([EDGE_BIN, "wg-pubkey", keys[ns]]).stdout.strip()
+        argv = [EDGE_BIN, "enroll", ctrl_addr, pin, ns, "edge-1", pub,
+                os.path.join(tmp, f"{ns}.cert"),
+                os.path.join(tmp, f"{ns}.key")]
+        if endpoint:
+            argv.append(endpoint)
+        enroll_out[ns] = _product(
+            argv, {"SDWAN_ENROLL_CODE": code}).stdout.strip()
+    configs = {}
+    for ns in ("hub", "branch"):
+        out = enroll_out[ns]
+        state = os.path.join(tmp, f"{ns}-state")
+        applied = _product(
+            [EDGE_BIN, "apply-config", ctrl_addr, pin, ns, "edge-1",
+             os.path.join(tmp, f"{ns}.cert"), os.path.join(tmp, f"{ns}.key"),
+             pubkey, state, keys[ns]]).stdout.strip()
+        with open(os.path.join(state, "current.bundle")) as fh:
+            bundle = fh.read()
+        wg_conf_path = os.path.join(state, "wg0.conf")
+        with open(wg_conf_path) as fh:
+            wg_conf = fh.read()
+        mode = stat.S_IMODE(os.stat(wg_conf_path).st_mode)
+        configs[ns] = parse_wg_conf(wg_conf)
+        check(f"provision {ns}: enroll + signed SITE bundle applied + "
+              f"wg0.conf rendered",
+              out.startswith("OK 10.77.0.")
+              and applied.startswith("OK applied version ")
+              and f"SITE hub {HUB_LAN_NET}" in bundle
+              and f"SITE branch {BR_LAN_NET}" in bundle
+              and mode == 0o600,
+              f"enroll={out} apply={applied} wg0.conf mode={oct(mode)}")
+        print(f"{ns} wg0.conf (from signed bundle):\n" +
+              "\n".join("  " + ln for ln in wg_conf.splitlines()
+                        if not ln.startswith("PrivateKey")))
+
+    # Tampered SITE line must be refused and keep the running config.
+    fetched = _product(
+        [EDGE_BIN, "fetch-config", ctrl_addr, pin, "hub", "edge-1",
+         os.path.join(tmp, "hub.cert"),
+         os.path.join(tmp, "hub.key")]).stdout
+    tampered_path = os.path.join(tmp, "tampered.bundle")
+    with open(tampered_path, "w") as fh:
+        fh.write(fetched.replace(BR_LAN_NET, "10.0.0.0/8"))
+    hub_state = os.path.join(tmp, "hub-state")
+    with open(os.path.join(hub_state, "current.bundle")) as fh:
+        before = fh.read()
+    proc = _product(
+        [EDGE_BIN, "apply-config-file", tampered_path, "hub", "edge-1",
+         pubkey, hub_state, keys["hub"]], check_rc=False)
+    with open(os.path.join(hub_state, "current.bundle")) as fh:
+        after = fh.read()
+    check("tampered SITE bundle refused, running config kept",
+          proc.returncode != 0 and before == after,
+          f"rc={proc.returncode} current unchanged={before == after}")
+    lab.controller.terminate()
+    lab.controller.wait(timeout=5)
+    lab.controller = None
+    return configs
 
 
 def build_topology(lab):
@@ -519,37 +718,49 @@ def build_topology(lab):
     check("ip_forward enabled in hub+branch netns", fwd == {"hub": "1", "branch": "1"},
           str(fwd))
 
-    hub_priv, hub_pub, key_src = gen_x25519()
-    br_priv, br_pub, _ = gen_x25519()
-    print(f"X25519 keys generated in memory via {key_src} (never written to disk)")
-    for ns, addr in (("hub", HUB_WG), ("branch", BR_WG)):
+    # Tunnel parameters come from the rendered wg0.conf of each edge
+    # (signed SITE bundle), applied verbatim via genetlink.
+    configs = provision_via_controller(lab)
+    for ns in ("hub", "branch"):
+        iface = configs[ns]["interface"]
         lab.ip(ns, "link", "add", "wg0", "type", "wireguard")
-        lab.ip(ns, "addr", "add", f"{addr}/32", "dev", "wg0")
-        lab.ip(ns, "link", "set", "dev", "wg0", "mtu", str(WG_MTU), "up")
-    lab.wg_set("hub", {
-        "ifname": "wg0", "replace_peers": True, "listen_port": WG_PORT,
-        "private_key_b64": base64.b64encode(hub_priv).decode(),
-        "peers": [{"public_key_b64": base64.b64encode(br_pub).decode(),
-                   "allowed_ips": [f"{BR_WG}/32", BR_LAN_NET]}]})
-    lab.wg_set("branch", {
-        "ifname": "wg0", "replace_peers": True, "listen_port": WG_PORT,
-        "private_key_b64": base64.b64encode(br_priv).decode(),
-        "peers": [{"public_key_b64": base64.b64encode(hub_pub).decode(),
-                   "endpoint": f"{WAN_A_HUB}:{WG_PORT}",
-                   "persistent_keepalive": 1,
-                   "allowed_ips": [f"{HUB_WG}/32", HUB_LAN_NET]}]})
-    lab.ip("hub", "route", "add", BR_LAN_NET, "dev", "wg0")
-    lab.ip("hub", "route", "add", f"{BR_WG}/32", "dev", "wg0")
-    lab.ip("branch", "route", "add", HUB_LAN_NET, "dev", "wg0")
-    lab.ip("branch", "route", "add", f"{HUB_WG}/32", "dev", "wg0")
+        lab.ip(ns, "addr", "add", iface["Address"], "dev", "wg0")
+        lab.ip(ns, "link", "set", "dev", "wg0", "mtu", iface["MTU"], "up")
+        peers = []
+        for peer_cfg in configs[ns]["peers"]:
+            peer = {
+                "public_key_b64": peer_cfg["PublicKey"],
+                "allowed_ips": [a.strip() for a in
+                                peer_cfg["AllowedIPs"].split(",")],
+                "persistent_keepalive":
+                    int(peer_cfg.get("PersistentKeepalive", "0")),
+            }
+            if peer_cfg.get("Endpoint"):
+                peer["endpoint"] = peer_cfg["Endpoint"]
+            peers.append(peer)
+            for allowed in peer["allowed_ips"]:
+                lab.ip(ns, "route", "add", allowed, "dev", "wg0")
+        lab.wg_set(ns, {
+            "ifname": "wg0", "replace_peers": True,
+            "listen_port": int(iface["ListenPort"]),
+            "private_key_b64": iface["PrivateKey"],
+            "peers": peers})
+    branch_peer_cfg = configs["branch"]["peers"][0]
+    hub_pub = base64.b64decode(branch_peer_cfg["PublicKey"])
+    branch_allowed = [a.strip() for a in
+                      branch_peer_cfg["AllowedIPs"].split(",")]
+    branch_dns = configs["branch"]["interface"].get("DNS", "").split(",")[0].strip()
 
     mtu = lab.ip("branch", "-o", "link", "show", "wg0").stdout
-    check(f"wg0 MTU {WG_MTU}", f"mtu {WG_MTU}" in mtu, mtu.strip()[:110])
+    want_mtu = configs["branch"]["interface"]["MTU"]
+    check(f"wg0 MTU {want_mtu} (from rendered wg0.conf)",
+          f"mtu {want_mtu}" in mtu, mtu.strip()[:110])
     dev = lab.wg_get("branch")
     peer = dev["peers"][0] if dev["peers"] else {}
-    check("genetlink GET_DEVICE: branch peer endpoint via wan-a + AllowedIPs",
-          peer.get("endpoint") == f"{WAN_A_HUB}:{WG_PORT}"
-          and set(peer.get("allowed_ips", [])) == {f"{HUB_WG}/32", HUB_LAN_NET},
+    check("genetlink GET_DEVICE: branch peer endpoint + AllowedIPs match "
+          "rendered wg0.conf",
+          peer.get("endpoint") == branch_peer_cfg.get("Endpoint")
+          and set(peer.get("allowed_ips", [])) == set(branch_allowed),
           f"endpoint={peer.get('endpoint')} allowed={peer.get('allowed_ips')}")
 
     deadline = time.time() + 10
@@ -574,7 +785,7 @@ def build_topology(lab):
     check("LAN ping hub-lan -> branch-lan routed via wg0 (pre-NAT)",
           p["loss_pct"] == 0,
           f"loss={p['loss_pct']}% avg={p['avg_ms']}ms max={p['max_ms']}ms")
-    return hub_pub
+    return hub_pub, branch_allowed, branch_dns
 
 
 def nat_proof(lab):
@@ -633,7 +844,7 @@ def nat_proof(lab):
     return engine
 
 
-def failover_proof(lab, hub_pub):
+def failover_proof(lab, hub_pub, branch_allowed):
     section("2. Dual-WAN failover: wan-a down, endpoint -> wan-b")
     before = lab.wg_get("branch")["peers"][0]
     t0 = time.monotonic()
@@ -644,8 +855,8 @@ def failover_proof(lab, hub_pub):
         "peers": [{"public_key_b64": base64.b64encode(hub_pub).decode(),
                    "flags": WGPEER_F_UPDATE_ONLY | WGPEER_F_REPLACE_ALLOWEDIPS,
                    "endpoint": f"{WAN_B_HUB}:{WG_PORT}",
-                   "persistent_keepalive": 1,
-                   "allowed_ips": [f"{HUB_WG}/32", HUB_LAN_NET]}]})
+                   "persistent_keepalive": 25,
+                   "allowed_ips": branch_allowed}]})
     converged_ms = None
     deadline = t0 + 15
     while time.monotonic() < deadline:
@@ -676,8 +887,8 @@ def failover_proof(lab, hub_pub):
     t_hs = time.monotonic()
     lab.wg_set("branch", {"ifname": "wg0", "peers": [
         {"public_key_b64": pub_b64, "endpoint": f"{WAN_B_HUB}:{WG_PORT}",
-         "persistent_keepalive": 1,
-         "allowed_ips": [f"{HUB_WG}/32", HUB_LAN_NET]}]})
+         "persistent_keepalive": 25,
+         "allowed_ips": branch_allowed}]})
     hs_new, hs_ms = 0, None
     while time.monotonic() - t_hs < 10:
         lab.ping("branch", HUB_WG, count=1, wait="0.5")
@@ -693,14 +904,15 @@ def failover_proof(lab, hub_pub):
     return converged_ms
 
 
-def dns_proof(lab):
-    section("4. DNS stub on hub LAN, queried from branch LAN through tunnel")
+def dns_proof(lab, dns_server):
+    section("4. DNS stub on hub LAN, queried from branch LAN through "
+            "tunnel (server from rendered wg0.conf DNS)")
     lab.start_server("hub-lan", ["dns-server", HUB_LAN_HOST], "dns-stub")
-    out = lab.helper("branch-lan", ["dns-query", HUB_LAN_HOST, "lab.sdwanlite.test"])
+    out = lab.helper("branch-lan", ["dns-query", dns_server, "lab.sdwanlite.test"])
     ans = json.loads(out.stdout.strip().splitlines()[-1])
     check("DNS answer through wg0", ans.get("answer") == HUB_LAN_HOST,
           f"query={ans.get('query')} answer={ans.get('answer')} "
-          f"rtt={ans.get('rtt_ms')}ms server={HUB_LAN_HOST}:53")
+          f"rtt={ans.get('rtt_ms')}ms server={dns_server}:53 (wg0.conf DNS)")
     return ans
 
 
@@ -824,15 +1036,16 @@ def main():
     uid_map = require_isolated_userns()
     print(f"isolated user+net namespace confirmed (uid_map: {uid_map}), "
           f"kernel {os.uname().release}")
-    print(f"product binary under test: {EDGE_BIN}")
+    print(f"product binaries under test: edge={EDGE_BIN} "
+          f"controller={CONTROLLER_BIN}")
     lab = Lab()
     try:
-        hub_pub = build_topology(lab)
+        hub_pub, branch_allowed, branch_dns = build_topology(lab)
         nat_engine = nat_proof(lab)
         section("5. Health before failover/QoS traffic (genetlink GET_DEVICE)")
         before = health(lab, "before")
-        conv_ms = failover_proof(lab, hub_pub)
-        dns_proof(lab)
+        conv_ms = failover_proof(lab, hub_pub, branch_allowed)
+        dns_proof(lab, branch_dns)
         no_qos, with_qos = qos_proof(lab)
         section("5b. Health after all traffic")
         after = health(lab, "after")

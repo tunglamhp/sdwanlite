@@ -227,3 +227,40 @@ NAT. Chưa chứng minh: thiết bị/interface chi nhánh thật, NAT traversal
 qua Internet thật, MTU/path thật, tải giờ cao điểm thật, và cấp phát
 cấu hình site-to-site từ controller/edge (bản dựng mới ở core + test).
 Pilot mạng thật vẫn BLOCK chờ phê duyệt riêng và pentest độc lập.
+
+## Tích hợp mạng site controller/edge (0.5.0, 2026-12-26)
+
+Điều kiện đo: máy vận hành, `scripts/lab-netns.sh` trong `unshare -rn`
+như Phase 4, nhưng đường cấp phát là đường sản phẩm thật: controller
+release khai mạng site hub 192.168.50.0/24 và branch 192.168.60.0/24
+(MTU 1420, DNS 192.168.50.10) qua `set-site-network`, phát mã một lần,
+hai edge enroll mTLS (hub kèm endpoint WAN chính), controller ký gói
+chứa dòng SITE, mỗi edge kiểm chữ ký + health-check ngữ nghĩa + áp và
+sinh `wg0.conf` (0600); interface wg0, địa chỉ, MTU, peer, AllowedIPs,
+endpoint, keepalive và route trong namespace lấy nguyên văn từ
+`wg0.conf` đó. Gói bị sửa dòng SITE bị từ chối và bản đang chạy giữ
+nguyên (kiểm trong lab). Giàn vật lý (veth WAN/LAN, NAT nft, gán fwmark,
+chuyển endpoint khi failover bằng netlink) vẫn là giàn lab.
+
+| Hạng mục | Số đo lab (lần chạy tích hợp đầu, PASS 28/28; lần hai cũng 28/28) |
+|---|---|
+| Provisioning | enroll hub 10.77.0.1 / branch 10.77.0.2, áp gói phiên bản 1/2, `wg0.conf` quyền 0600 hai phía |
+| Handshake + overlay ping | tuổi handshake 0,11 s; ping mất 0%, trung bình 0,317 ms |
+| LAN ↔ LAN qua tunnel (trước NAT) | mất 0% hai chiều, trung bình 1,065 ms / 1,165 ms |
+| NAT masquerade (nft) | phía hub thấy nguồn 10.77.0.2, counter 3 gói/108 B, ping mất 0% |
+| Failover đa WAN | hội tụ 61 ms, LAN ping mất 0%; handshake mới qua WAN dự phòng 104 ms |
+| DNS qua tunnel | máy chủ lấy từ dòng DNS trong `wg0.conf`, trả lời đúng, RTT 0,72 ms |
+| QoS thoại dưới bulk bão hoà 10 Mbit/s | RTT trung bình 399,83 ms → 0,58 ms, p95 402,61 → 1,61 ms, mất 0,4% → 0% |
+| Health sản phẩm | verdict healthy, exit 0 hai phía; delta hub rx +23.220.628 B/tx +121.372 B, branch rx +117.664 B/tx +23.216.928 B |
+
+Dung lượng release+strip trên máy vận hành: edge 1.530.688 B (ngân sách
+1.560.000 B), controller 1.635.456 B (ngân sách 1.665.000 B).
+
+Giới hạn trung thực: hai lần chạy tích hợp trên máy vận hành, cả hai
+PASS 28/28 (lần hai: failover 74 ms, handshake mới 117 ms, thoại
+399,39 → 0,52 ms; cộng các
+lần chạy Phase 4 trước đó cho cùng topology/QoS); chuyển endpoint khi
+failover vẫn do giàn lab cập nhật netlink trên peer đã render, chưa
+phải controller cấp lại cấu hình; chưa chứng minh thiết bị/interface
+chi nhánh thật, NAT traversal Internet thật, nhiều edge chung một site.
+Pilot mạng thật vẫn BLOCK.
