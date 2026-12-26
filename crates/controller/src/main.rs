@@ -11,9 +11,10 @@
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
 //! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
-//! - `console <store> [addr]` -> console web lab chỉ đọc (HTTP tối giản tự
-//!   viết bằng std: chỉ GET, trần kích thước request, timeout). Chưa có đăng
-//!   nhập/phân quyền — mặc định nghe localhost, chỉ dùng lab.
+//! - `console <store> [addr]` -> console web lab có đăng nhập/phân quyền
+//!   admin/viewer (HTTP tối giản tự viết bằng std, trần kích thước request,
+//!   timeout). Mặc định nghe localhost qua HTTP cho lab; chưa có TLS tích
+//!   hợp, phơi ra mạng cần reverse proxy TLS.
 //! - `PING` -> `PONG`
 //!
 //! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
@@ -26,6 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+
+mod auth;
 
 use sdwan_core::{
     hex_decode, hex_encode, signing_public_key_hex, valid_name, valid_wireguard_public_key,
@@ -719,15 +722,19 @@ fn issue_code(store: &str, site: &str, edge: &str) {
     println!("{code}");
 }
 
-// ---- Console lab chỉ đọc -------------------------------------------------
-// HTTP tối giản bằng std, không thêm dependency. Chỉ GET các đường cố định;
-// request có trần kích thước và timeout; không ghi bất cứ thứ gì. Chưa có
-// đăng nhập/phân quyền nên chỉ dùng lab/localhost (xem docs/SECURITY.md).
+// ---- Console lab có đăng nhập/phân quyền --------------------------------
+// HTTP tối giản bằng std, không thêm dependency HTTP. Mọi API dữ liệu yêu
+// cầu phiên đăng nhập; thao tác ghi yêu cầu thêm CSRF token và quyền phù
+// hợp kiểm tra phía máy chủ (xem auth.rs). Console nghe HTTP trên
+// localhost cho lab: chưa có TLS tích hợp, muốn phơi ra mạng phải đặt sau
+// reverse proxy TLS (cookie khi đó mang thêm Secure) — không tuyên bố an
+// toàn khi mở thẳng ra Internet.
 
 const CONSOLE_HTML: &str = include_str!("console.html");
 const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
 const LOGO_DARK_SVG: &str = include_str!("../../../assets/logo-dark.svg");
 const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
+const MAX_BODY_BYTES: usize = 16 * 1024;
 
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -745,7 +752,7 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-/// JSON trạng thái chỉ đọc từ nội dung sổ đăng ký. Chỉ xuất site/edge/địa chỉ
+/// JSON trạng thái từ nội dung sổ đăng ký. Chỉ xuất site/edge/địa chỉ
 /// overlay và phiên bản cấu hình — không khoá công khai, không vân tay chứng
 /// chỉ, không mã đăng ký (kể cả dạng băm). Sổ chưa có (None) = chưa site thật.
 fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
@@ -789,46 +796,6 @@ fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
         config_version,
         edges.join(",")
     ))
-}
-
-/// Định tuyến thuần của console: (mã HTTP, content-type, thân). Tách riêng để
-/// test không cần mở socket.
-fn console_route(
-    method: &str,
-    path: &str,
-    store_text: Option<&str>,
-) -> (u16, &'static str, Vec<u8>) {
-    if method != "GET" {
-        return (
-            405,
-            "text/plain; charset=utf-8",
-            b"chi doc: chi ho tro GET\n".to_vec(),
-        );
-    }
-    let path = path.split('?').next().unwrap_or("/");
-    match path {
-        "/" | "/index.html" => (
-            200,
-            "text/html; charset=utf-8",
-            CONSOLE_HTML.as_bytes().to_vec(),
-        ),
-        "/logo.svg" => (200, "image/svg+xml", LOGO_SVG.as_bytes().to_vec()),
-        "/logo-dark.svg" => (200, "image/svg+xml", LOGO_DARK_SVG.as_bytes().to_vec()),
-        "/favicon.svg" => (200, "image/svg+xml", FAVICON_SVG.as_bytes().to_vec()),
-        "/api/status" => match console_status_json(store_text) {
-            Ok(json) => (200, "application/json", json.into_bytes()),
-            Err(_) => (
-                500,
-                "application/json",
-                b"{\"error\":\"registry-unreadable\"}".to_vec(),
-            ),
-        },
-        _ => (
-            404,
-            "text/plain; charset=utf-8",
-            b"khong tim thay\n".to_vec(),
-        ),
-    }
 }
 
 /// Host có thuộc loopback không: `127.0.0.1`, `localhost` (không phân biệt
@@ -879,6 +846,13 @@ struct ConsoleHead {
     method: String,
     path: String,
     host: Option<String>,
+    headers: std::collections::HashMap<String, String>,
+}
+
+impl ConsoleHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
 }
 
 /// Đọc phần đầu request console với deadline TỔNG (không phải timeout cho
@@ -886,12 +860,13 @@ struct ConsoleHead {
 /// thời gian còn lại tới deadline, nên client nhỏ giọt (slowloris) vẫn bị
 /// cắt đúng hạn. Trần: tổng 8 KiB, tối đa 32 dòng header (quá -> 431),
 /// quá deadline -> 408, hỏng định dạng -> 400. Trả Ok(None) nếu client đóng
-/// kết nối trước khi gửi byte nào.
+/// kết nối trước khi gửi byte nào. Byte đã đọc vượt phần đầu (thân request
+/// đến cùng gói) được trả kèm để đọc tiếp phần thân.
 fn read_console_head<R: Read>(
     reader: &mut R,
     deadline: std::time::Instant,
     set_timeout: &mut dyn FnMut(std::time::Duration),
-) -> Result<Option<ConsoleHead>, u16> {
+) -> Result<Option<(ConsoleHead, Vec<u8>)>, u16> {
     let mut buf: Vec<u8> = Vec::new();
     let head_len = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -925,6 +900,7 @@ fn read_console_head<R: Read>(
     if head_len > 8192 {
         return Err(431);
     }
+    let rest = buf[head_len..].to_vec();
     let text = std::str::from_utf8(&buf[..head_len]).map_err(|_| 400u16)?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or(400u16)?;
@@ -933,7 +909,7 @@ fn read_console_head<R: Read>(
         return Err(400);
     };
     let (method, path) = (method.to_string(), path.to_string());
-    let mut host: Option<String> = None;
+    let mut headers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut header_count = 0usize;
     for line in lines {
         if line.is_empty() {
@@ -946,46 +922,1013 @@ fn read_console_head<R: Read>(
         let Some((name, value)) = line.split_once(':') else {
             return Err(400);
         };
-        if name.trim().eq_ignore_ascii_case("host") {
-            if host.is_some() {
-                return Err(400); // Host trùng: mơ hồ, từ chối.
-            }
-            host = Some(value.trim().to_string());
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(400);
         }
+        // Header nhạy cảm trùng lặp = mơ hồ, từ chối thay vì đoán.
+        let sensitive = matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "content-type"
+                | "cookie"
+                | "x-csrf-token"
+                | "origin"
+                | "transfer-encoding"
+                | "x-forwarded-proto"
+        );
+        if headers.contains_key(&name) {
+            if sensitive {
+                return Err(400);
+            }
+            continue;
+        }
+        headers.insert(name, value.trim().to_string());
     }
-    Ok(Some(ConsoleHead { method, path, host }))
+    let host = headers.get("host").cloned();
+    Ok(Some((
+        ConsoleHead {
+            method,
+            path,
+            host,
+            headers,
+        },
+        rest,
+    )))
 }
 
-/// Mọi phản hồi console — kể cả lỗi 403/408/431/500 — đều đi qua đây để
-/// luôn đủ header bảo mật như đường chính.
-fn write_console_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+/// Đọc thân request đúng Content-Length byte, cùng deadline tổng với phần
+/// đầu. Thân đã đến một phần trong `rest` được dùng trước.
+fn read_console_body<R: Read>(
+    reader: &mut R,
+    mut body: Vec<u8>,
+    len: usize,
+    deadline: std::time::Instant,
+    set_timeout: &mut dyn FnMut(std::time::Duration),
+) -> Result<Vec<u8>, u16> {
+    body.truncate(len);
+    while body.len() < len {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(408);
+        }
+        set_timeout(remaining);
+        let mut chunk = [0u8; 4096];
+        let want = chunk.len().min(len - body.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return Err(400),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(408)
+            }
+            Err(_) => return Err(400),
+        }
+    }
+    Ok(body)
+}
+
+/// Mọi phản hồi console — kể cả lỗi — đều đi qua đây để luôn đủ header bảo
+/// mật như đường chính.
+fn write_console_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[String],
+) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
-    let _ = write!(
-        stream,
+    let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Content-Security-Policy: default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n\
-         Connection: close\r\n\r\n",
+         Referrer-Policy: no-referrer\r\n",
         body.len()
     );
+    for header in extra_headers {
+        head.push_str(header);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
 
-fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) {
+type ConsoleReply = (u16, &'static str, Vec<u8>, Vec<String>);
+
+fn json_reply(status: u16, json: String) -> ConsoleReply {
+    (status, "application/json", json.into_bytes(), Vec::new())
+}
+
+fn error_reply(status: u16, code: &str, message: &str) -> ConsoleReply {
+    json_reply(
+        status,
+        format!(
+            "{{\"error\":\"{}\",\"message\":\"{}\"}}",
+            json_escape(code),
+            json_escape(message)
+        ),
+    )
+}
+
+/// Cookie phiên: HttpOnly (JS không đọc được), SameSite=Strict (không gửi
+/// theo request chéo trang), Path=/, hạn theo TTL phiên. Secure chỉ thêm
+/// khi console chạy sau TLS (biến môi trường hoặc reverse proxy báo
+/// X-Forwarded-Proto: https) — trên HTTP localhost, Secure sẽ làm trình
+/// duyệt không gửi cookie nữa.
+fn session_cookie_header(tok: &str, ttl_secs: u64, secure: bool) -> String {
+    format!(
+        "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        auth::SESSION_COOKIE,
+        tok,
+        ttl_secs,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn clear_cookie_header(secure: bool) -> String {
+    format!(
+        "Set-Cookie: {}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        auth::SESSION_COOKIE,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// Origin (nếu trình duyệt gửi) phải cùng Host của request: chặn form/JS
+/// từ trang khác gọi API ghi của console.
+fn origin_matches_host(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let Some(host) = host else { return false };
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let origin_host = rest.split('/').next().unwrap_or("");
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host.trim())
+}
+
+struct ConsoleCtx {
+    store: String,
+    auth: Mutex<auth::AuthState>,
+    /// Ép cookie Secure (khi đặt console sau reverse proxy TLS).
+    secure_cookie_env: bool,
+}
+
+impl ConsoleCtx {
+    fn secure_cookie(&self, head: &ConsoleHead) -> bool {
+        self.secure_cookie_env
+            || head
+                .header("x-forwarded-proto")
+                .map(|v| v.eq_ignore_ascii_case("https"))
+                .unwrap_or(false)
+    }
+
+    fn session_token(&self, head: &ConsoleHead) -> Option<String> {
+        auth::cookie_value(head.header("cookie"), auth::SESSION_COOKIE)
+    }
+
+    /// Tài khoản của phiên hiện tại (quyền đọc tươi từ đĩa mỗi request, đổi
+    /// quyền có hiệu lực ngay). None = chưa đăng nhập/phiên hết hạn/tài
+    /// khoản đã bị xoá.
+    fn current_account(&self, head: &ConsoleHead) -> Result<Option<auth::Account>, ConsoleReply> {
+        let Some(tok) = self.session_token(head) else {
+            return Ok(None);
+        };
+        let username = {
+            let mut state = self.auth.lock().unwrap();
+            state.session_username(&tok)
+        };
+        let Some(username) = username else {
+            return Ok(None);
+        };
+        let accounts = auth::load_accounts(&self.store).map_err(|_| {
+            error_reply(
+                500,
+                "accounts-unreadable",
+                "Không đọc được dữ liệu tài khoản.",
+            )
+        })?;
+        Ok(accounts
+            .into_iter()
+            .find(|a| a.username.eq_ignore_ascii_case(&username)))
+    }
+
+    /// Cổng cho API cần đăng nhập; `admin_only` thêm kiểm tra quyền quản
+    /// trị, `csrf` thêm kiểm tra CSRF token cho thao tác ghi.
+    fn require(
+        &self,
+        head: &ConsoleHead,
+        admin_only: bool,
+        csrf: bool,
+    ) -> Result<auth::Account, ConsoleReply> {
+        let account = self
+            .current_account(head)?
+            .ok_or_else(|| error_reply(401, "unauthorized", "Vui lòng đăng nhập để tiếp tục."))?;
+        if admin_only && account.role != auth::Role::Admin {
+            return Err(error_reply(
+                403,
+                "forbidden",
+                "Tài khoản của bạn chỉ được xem, không thực hiện được thao tác này.",
+            ));
+        }
+        if csrf {
+            let tok = self.session_token(head).unwrap_or_default();
+            let sent = head.header("x-csrf-token").unwrap_or("");
+            let ok = {
+                let state = self.auth.lock().unwrap();
+                state.check_csrf(&tok, sent)
+            };
+            if !ok {
+                return Err(error_reply(
+                    403,
+                    "csrf",
+                    "Phiên làm việc đã thay đổi. Vui lòng tải lại trang rồi thử lại.",
+                ));
+            }
+        }
+        Ok(account)
+    }
+
+    fn start_session_reply(&self, head: &ConsoleHead, account: &auth::Account) -> ConsoleReply {
+        let (tok, csrf) = {
+            let mut state = self.auth.lock().unwrap();
+            state.create_session(&account.username)
+        };
+        let ttl = self.auth.lock().unwrap().session_ttl_secs;
+        let (status, content_type, body, _) = json_reply(
+            200,
+            format!(
+                "{{\"version\":\"{}\",\"username\":\"{}\",\"role\":\"{}\",\"csrf\":\"{}\"}}",
+                env!("CARGO_PKG_VERSION"),
+                json_escape(&account.username),
+                account.role.as_str(),
+                csrf
+            ),
+        );
+        (
+            status,
+            content_type,
+            body,
+            vec![session_cookie_header(&tok, ttl, self.secure_cookie(head))],
+        )
+    }
+}
+
+fn parse_json_body(body: &[u8]) -> Result<std::collections::HashMap<String, String>, ConsoleReply> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| error_reply(400, "bad-request", "Dữ liệu gửi lên chưa đúng định dạng."))?;
+    auth::parse_flat_json_object(text)
+        .ok_or_else(|| error_reply(400, "bad-request", "Dữ liệu gửi lên chưa đúng định dạng."))
+}
+
+fn field<'a>(
+    fields: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> Result<&'a str, ConsoleReply> {
+    fields
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| error_reply(400, "bad-request", "Thiếu thông tin cần thiết."))
+}
+
+fn validate_new_account(username: &str, pw: &str) -> Result<(), ConsoleReply> {
+    if !auth::valid_username(username) {
+        return Err(error_reply(
+            400,
+            "invalid-username",
+            "Tên đăng nhập cần 3-32 ký tự chữ, số hoặc dấu . _ - và không có khoảng trắng.",
+        ));
+    }
+    if !auth::valid_password(pw) {
+        return Err(error_reply(
+            400,
+            "invalid-password",
+            "Mật khẩu cần từ 10 đến 128 ký tự.",
+        ));
+    }
+    Ok(())
+}
+
+/// Định tuyến console. Mọi quyết định quyền đều ở phía máy chủ tại đây;
+/// giao diện chỉ ẩn/hiện theo quyền cho dễ dùng.
+fn console_dispatch(
+    ctx: &ConsoleCtx,
+    head: &ConsoleHead,
+    body: &[u8],
+    source_ip: &str,
+) -> ConsoleReply {
+    let path = head.path.split('?').next().unwrap_or("/").to_string();
+    let method = head.method.as_str();
+    match (method, path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => (
+            200,
+            "text/html; charset=utf-8",
+            CONSOLE_HTML.as_bytes().to_vec(),
+            Vec::new(),
+        ),
+        ("GET", "/logo.svg") => (
+            200,
+            "image/svg+xml",
+            LOGO_SVG.as_bytes().to_vec(),
+            Vec::new(),
+        ),
+        ("GET", "/logo-dark.svg") => (
+            200,
+            "image/svg+xml",
+            LOGO_DARK_SVG.as_bytes().to_vec(),
+            Vec::new(),
+        ),
+        ("GET", "/favicon.svg") => (
+            200,
+            "image/svg+xml",
+            FAVICON_SVG.as_bytes().to_vec(),
+            Vec::new(),
+        ),
+        ("GET", "/api/me") => {
+            let account = match ctx.current_account(head) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            match account {
+                Some(account) => {
+                    // Tải lại trang: cấp CSRF token mới (máy chủ chỉ giữ băm
+                    // nên không trả lại được token cũ).
+                    let tok = ctx.session_token(head).unwrap_or_default();
+                    let csrf = {
+                        let mut state = ctx.auth.lock().unwrap();
+                        state.rotate_csrf(&tok)
+                    };
+                    match csrf {
+                        Some(csrf) => json_reply(
+                            200,
+                            format!(
+                                "{{\"version\":\"{}\",\"username\":\"{}\",\"role\":\"{}\",\"csrf\":\"{}\"}}",
+                                env!("CARGO_PKG_VERSION"),
+                                json_escape(&account.username),
+                                account.role.as_str(),
+                                csrf
+                            ),
+                        ),
+                        None => error_reply(401, "unauthorized", "Vui lòng đăng nhập để tiếp tục."),
+                    }
+                }
+                None => {
+                    // Chưa có tài khoản nào: giao diện hiện màn thiết lập
+                    // đầu tiên (cần mã in ở console máy chủ).
+                    match auth::load_accounts(&ctx.store) {
+                        Ok(accounts) if accounts.is_empty() => json_reply(
+                            200,
+                            format!(
+                                "{{\"version\":\"{}\",\"setup_required\":true}}",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ),
+                        Ok(_) => json_reply(
+                            401,
+                            format!(
+                                "{{\"version\":\"{}\",\"error\":\"unauthorized\",\"message\":\"Vui lòng đăng nhập để tiếp tục.\"}}",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ),
+                        Err(_) => error_reply(
+                            500,
+                            "accounts-unreadable",
+                            "Không đọc được dữ liệu tài khoản.",
+                        ),
+                    }
+                }
+            }
+        }
+        ("GET", "/api/status") => {
+            if let Err(reply) = ctx.require(head, false, false) {
+                return reply;
+            }
+            let store_text = match std::fs::read_to_string(&ctx.store) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "registry-unreadable",
+                        "Không đọc được sổ đăng ký chi nhánh.",
+                    )
+                }
+            };
+            match console_status_json(store_text.as_deref()) {
+                Ok(json) => json_reply(200, json),
+                Err(_) => error_reply(
+                    500,
+                    "registry-unreadable",
+                    "Không đọc được sổ đăng ký chi nhánh.",
+                ),
+            }
+        }
+        ("GET", "/api/users") => {
+            if let Err(reply) = ctx.require(head, true, false) {
+                return reply;
+            }
+            match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => {
+                    let items: Vec<String> = accounts
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "{{\"username\":\"{}\",\"role\":\"{}\",\"created_unix\":{}}}",
+                                json_escape(&a.username),
+                                a.role.as_str(),
+                                a.created_unix
+                            )
+                        })
+                        .collect();
+                    json_reply(200, format!("{{\"users\":[{}]}}", items.join(",")))
+                }
+                Err(_) => error_reply(
+                    500,
+                    "accounts-unreadable",
+                    "Không đọc được dữ liệu tài khoản.",
+                ),
+            }
+        }
+        ("POST", "/api/setup") => {
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (code, username, pw) = match (
+                field(&fields, "code"),
+                field(&fields, "username"),
+                field(&fields, "password"),
+            ) {
+                (Ok(c), Ok(u), Ok(p)) => (c.to_string(), u.to_string(), p.to_string()),
+                _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+            };
+            if let Err(reply) = validate_new_account(&username, &pw) {
+                return reply;
+            }
+            let phc = match auth::hash_password(&pw) {
+                Ok(phc) => phc,
+                Err(_) => {
+                    return error_reply(500, "hash-failed", "Không tạo được tài khoản lúc này.")
+                }
+            };
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            if !accounts.is_empty() {
+                return error_reply(
+                    409,
+                    "already-setup",
+                    "Hệ thống đã có tài khoản quản trị. Vui lòng đăng nhập.",
+                );
+            }
+            let code_ok = {
+                let state = ctx.auth.lock().unwrap();
+                state.check_setup_code(&code)
+            };
+            if !code_ok {
+                auth::append_audit(&ctx.store, "setup_admin", &username, "-", "rejected");
+                return error_reply(
+                    403,
+                    "invalid-setup-code",
+                    "Mã thiết lập chưa đúng hoặc đã hết hạn. Mã được in ở console máy chủ khi khởi động.",
+                );
+            }
+            let account = auth::Account {
+                username: username.clone(),
+                role: auth::Role::Admin,
+                phc,
+                created_unix: auth::now_unix(),
+            };
+            if auth::save_accounts(&ctx.store, std::slice::from_ref(&account)).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            {
+                let mut state = ctx.auth.lock().unwrap();
+                state.clear_setup_code();
+            }
+            auth::append_audit(&ctx.store, "setup_admin", &username, &username, "ok");
+            ctx.start_session_reply(head, &account)
+        }
+        ("POST", "/api/login") => {
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (username, pw) = match (field(&fields, "username"), field(&fields, "password")) {
+                (Ok(u), Ok(p)) => (u.to_string(), p.to_string()),
+                _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+            };
+            {
+                let state = ctx.auth.lock().unwrap();
+                if state.is_locked(&username, source_ip) {
+                    drop(state);
+                    auth::append_audit(&ctx.store, "login_locked", &username, "-", "rejected");
+                    return error_reply(
+                        429,
+                        "locked",
+                        "Thử đăng nhập quá nhiều lần. Vui lòng chờ một lúc rồi thử lại.",
+                    );
+                }
+            }
+            let accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            let account = accounts
+                .into_iter()
+                .find(|a| a.username.eq_ignore_ascii_case(&username));
+            // Tài khoản không tồn tại vẫn kiểm tra với băm giả: thời gian
+            // phản hồi và câu lỗi giống hệt sai mật khẩu.
+            let phc = match &account {
+                Some(a) => a.phc.clone(),
+                None => ctx.auth.lock().unwrap().dummy_phc.clone(),
+            };
+            let password_ok = auth::verify_password(&pw, &phc);
+            match account {
+                Some(account) if password_ok => {
+                    {
+                        let mut state = ctx.auth.lock().unwrap();
+                        state.clear_failures(&username, source_ip);
+                    }
+                    auth::append_audit(&ctx.store, "login_ok", &account.username, "-", "ok");
+                    ctx.start_session_reply(head, &account)
+                }
+                _ => {
+                    let locked_now = {
+                        let mut state = ctx.auth.lock().unwrap();
+                        state.record_failure(&username, source_ip)
+                    };
+                    auth::append_audit(
+                        &ctx.store,
+                        "login_fail",
+                        &username,
+                        "-",
+                        if locked_now { "locked" } else { "rejected" },
+                    );
+                    error_reply(
+                        401,
+                        "invalid-credentials",
+                        "Tên đăng nhập hoặc mật khẩu chưa đúng.",
+                    )
+                }
+            }
+        }
+        ("POST", "/api/logout") => {
+            let account = match ctx.require(head, false, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            if let Some(tok) = ctx.session_token(head) {
+                let mut state = ctx.auth.lock().unwrap();
+                state.destroy_session(&tok);
+            }
+            auth::append_audit(&ctx.store, "logout", &account.username, "-", "ok");
+            let (status, content_type, body, _) = json_reply(200, "{\"ok\":true}".to_string());
+            (
+                status,
+                content_type,
+                body,
+                vec![clear_cookie_header(ctx.secure_cookie(head))],
+            )
+        }
+        ("POST", "/api/password") => {
+            let account = match ctx.require(head, false, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (current_pw, new_pw) = match (
+                field(&fields, "current_password"),
+                field(&fields, "new_password"),
+            ) {
+                (Ok(c), Ok(n)) => (c.to_string(), n.to_string()),
+                _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+            };
+            if !auth::valid_password(&new_pw) {
+                return error_reply(
+                    400,
+                    "invalid-password",
+                    "Mật khẩu mới cần từ 10 đến 128 ký tự.",
+                );
+            }
+            {
+                let state = ctx.auth.lock().unwrap();
+                if state.is_locked(&account.username, source_ip) {
+                    return error_reply(
+                        429,
+                        "locked",
+                        "Thử quá nhiều lần. Vui lòng chờ một lúc rồi thử lại.",
+                    );
+                }
+            }
+            if !auth::verify_password(&current_pw, &account.phc) {
+                {
+                    let mut state = ctx.auth.lock().unwrap();
+                    state.record_failure(&account.username, source_ip);
+                }
+                auth::append_audit(
+                    &ctx.store,
+                    "password_change",
+                    &account.username,
+                    &account.username,
+                    "rejected",
+                );
+                return error_reply(401, "invalid-credentials", "Mật khẩu hiện tại chưa đúng.");
+            }
+            let phc = match auth::hash_password(&new_pw) {
+                Ok(phc) => phc,
+                Err(_) => {
+                    return error_reply(500, "hash-failed", "Không đổi được mật khẩu lúc này.")
+                }
+            };
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let mut accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            let Some(target) = accounts
+                .iter_mut()
+                .find(|a| a.username.eq_ignore_ascii_case(&account.username))
+            else {
+                return error_reply(401, "unauthorized", "Vui lòng đăng nhập để tiếp tục.");
+            };
+            if target.phc != account.phc {
+                // Mật khẩu vừa bị đổi ở nơi khác giữa lúc kiểm tra.
+                return error_reply(
+                    409,
+                    "changed",
+                    "Mật khẩu vừa thay đổi ở nơi khác. Vui lòng đăng nhập lại.",
+                );
+            }
+            target.phc = phc;
+            if auth::save_accounts(&ctx.store, &accounts).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            {
+                let mut state = ctx.auth.lock().unwrap();
+                state.destroy_user_sessions(&account.username);
+                state.clear_failures(&account.username, source_ip);
+            }
+            auth::append_audit(
+                &ctx.store,
+                "password_change",
+                &account.username,
+                &account.username,
+                "ok",
+            );
+            let (status, content_type, body, _) = json_reply(
+                200,
+                "{\"ok\":true,\"message\":\"Đã đổi mật khẩu. Vui lòng đăng nhập lại.\"}"
+                    .to_string(),
+            );
+            (
+                status,
+                content_type,
+                body,
+                vec![clear_cookie_header(ctx.secure_cookie(head))],
+            )
+        }
+        ("POST", "/api/users") => {
+            let actor = match ctx.require(head, true, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (username, pw, role_text) = match (
+                field(&fields, "username"),
+                field(&fields, "password"),
+                field(&fields, "role"),
+            ) {
+                (Ok(u), Ok(p), Ok(r)) => (u.to_string(), p.to_string(), r.to_string()),
+                _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+            };
+            if let Err(reply) = validate_new_account(&username, &pw) {
+                return reply;
+            }
+            let Some(role) = auth::Role::parse(&role_text) else {
+                return error_reply(400, "invalid-role", "Quyền tài khoản chưa hợp lệ.");
+            };
+            let phc = match auth::hash_password(&pw) {
+                Ok(phc) => phc,
+                Err(_) => {
+                    return error_reply(500, "hash-failed", "Không tạo được tài khoản lúc này.")
+                }
+            };
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let mut accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            if accounts
+                .iter()
+                .any(|a| a.username.eq_ignore_ascii_case(&username))
+            {
+                return error_reply(409, "username-taken", "Tên đăng nhập này đã có người dùng.");
+            }
+            accounts.push(auth::Account {
+                username: username.clone(),
+                role,
+                phc,
+                created_unix: auth::now_unix(),
+            });
+            if auth::save_accounts(&ctx.store, &accounts).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            auth::append_audit(&ctx.store, "user_create", &actor.username, &username, "ok");
+            json_reply(200, "{\"ok\":true}".to_string())
+        }
+        ("POST", "/api/users/role") => {
+            let actor = match ctx.require(head, true, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (username, role_text) = match (field(&fields, "username"), field(&fields, "role")) {
+                (Ok(u), Ok(r)) => (u.to_string(), r.to_string()),
+                _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+            };
+            let Some(role) = auth::Role::parse(&role_text) else {
+                return error_reply(400, "invalid-role", "Quyền tài khoản chưa hợp lệ.");
+            };
+            if username.eq_ignore_ascii_case(&actor.username) {
+                return error_reply(400, "self-role", "Không tự đổi quyền của chính mình được.");
+            }
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let mut accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            let admins = accounts
+                .iter()
+                .filter(|a| a.role == auth::Role::Admin)
+                .count();
+            let Some(target) = accounts
+                .iter_mut()
+                .find(|a| a.username.eq_ignore_ascii_case(&username))
+            else {
+                return error_reply(404, "no-such-user", "Không tìm thấy tài khoản này.");
+            };
+            if target.role == auth::Role::Admin && role == auth::Role::Viewer && admins <= 1 {
+                return error_reply(
+                    400,
+                    "last-admin",
+                    "Phải còn ít nhất một tài khoản quản trị.",
+                );
+            }
+            target.role = role;
+            let target_name = target.username.clone();
+            if auth::save_accounts(&ctx.store, &accounts).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            auth::append_audit(
+                &ctx.store,
+                "role_change",
+                &actor.username,
+                &target_name,
+                role.as_str(),
+            );
+            json_reply(200, "{\"ok\":true}".to_string())
+        }
+        ("POST", "/api/users/password") => {
+            let actor = match ctx.require(head, true, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let (username, new_pw) =
+                match (field(&fields, "username"), field(&fields, "new_password")) {
+                    (Ok(u), Ok(p)) => (u.to_string(), p.to_string()),
+                    _ => return error_reply(400, "bad-request", "Thiếu thông tin cần thiết."),
+                };
+            if !auth::valid_password(&new_pw) {
+                return error_reply(
+                    400,
+                    "invalid-password",
+                    "Mật khẩu mới cần từ 10 đến 128 ký tự.",
+                );
+            }
+            let phc = match auth::hash_password(&new_pw) {
+                Ok(phc) => phc,
+                Err(_) => {
+                    return error_reply(500, "hash-failed", "Không đặt lại được mật khẩu lúc này.")
+                }
+            };
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let mut accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            let Some(target) = accounts
+                .iter_mut()
+                .find(|a| a.username.eq_ignore_ascii_case(&username))
+            else {
+                return error_reply(404, "no-such-user", "Không tìm thấy tài khoản này.");
+            };
+            target.phc = phc;
+            let target_name = target.username.clone();
+            if auth::save_accounts(&ctx.store, &accounts).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            {
+                let mut state = ctx.auth.lock().unwrap();
+                state.destroy_user_sessions(&target_name);
+            }
+            auth::append_audit(
+                &ctx.store,
+                "password_reset",
+                &actor.username,
+                &target_name,
+                "ok",
+            );
+            json_reply(200, "{\"ok\":true}".to_string())
+        }
+        ("POST", "/api/users/delete") => {
+            let actor = match ctx.require(head, true, true) {
+                Ok(account) => account,
+                Err(reply) => return reply,
+            };
+            let fields = match parse_json_body(body) {
+                Ok(fields) => fields,
+                Err(reply) => return reply,
+            };
+            let username = match field(&fields, "username") {
+                Ok(u) => u.to_string(),
+                Err(reply) => return reply,
+            };
+            if username.eq_ignore_ascii_case(&actor.username) {
+                return error_reply(
+                    400,
+                    "self-delete",
+                    "Không tự xoá tài khoản của chính mình được.",
+                );
+            }
+            let _lock = match auth::accounts_lock(&ctx.store) {
+                Ok(lock) => lock,
+                Err(_) => return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản."),
+            };
+            let mut accounts = match auth::load_accounts(&ctx.store) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    return error_reply(
+                        500,
+                        "accounts-unreadable",
+                        "Không đọc được dữ liệu tài khoản.",
+                    )
+                }
+            };
+            let Some(pos) = accounts
+                .iter()
+                .position(|a| a.username.eq_ignore_ascii_case(&username))
+            else {
+                return error_reply(404, "no-such-user", "Không tìm thấy tài khoản này.");
+            };
+            if accounts[pos].role == auth::Role::Admin
+                && accounts
+                    .iter()
+                    .filter(|a| a.role == auth::Role::Admin)
+                    .count()
+                    <= 1
+            {
+                return error_reply(
+                    400,
+                    "last-admin",
+                    "Phải còn ít nhất một tài khoản quản trị.",
+                );
+            }
+            let removed = accounts.remove(pos);
+            if auth::save_accounts(&ctx.store, &accounts).is_err() {
+                return error_reply(500, "storage", "Không lưu được dữ liệu tài khoản.");
+            }
+            {
+                let mut state = ctx.auth.lock().unwrap();
+                state.destroy_user_sessions(&removed.username);
+            }
+            auth::append_audit(
+                &ctx.store,
+                "user_delete",
+                &actor.username,
+                &removed.username,
+                "ok",
+            );
+            json_reply(200, "{\"ok\":true}".to_string())
+        }
+        _ => {
+            let known = matches!(
+                path.as_str(),
+                "/" | "/index.html"
+                    | "/logo.svg"
+                    | "/logo-dark.svg"
+                    | "/favicon.svg"
+                    | "/api/me"
+                    | "/api/status"
+                    | "/api/users"
+                    | "/api/setup"
+                    | "/api/login"
+                    | "/api/logout"
+                    | "/api/password"
+                    | "/api/users/role"
+                    | "/api/users/password"
+                    | "/api/users/delete"
+            );
+            if known {
+                error_reply(405, "method-not-allowed", "Thao tác này không được hỗ trợ.")
+            } else {
+                error_reply(404, "not-found", "Không tìm thấy trang này.")
+            }
+        }
+    }
+}
+
+fn handle_console(mut stream: TcpStream, ctx: Arc<ConsoleCtx>, bind_loopback: bool) {
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu request.
+    let source_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "-".to_string());
+    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu + thân request.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut reader = match stream.try_clone() {
         Ok(clone) => clone,
@@ -998,8 +1941,8 @@ fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) 
     let mut set_timeout = |remaining: std::time::Duration| {
         let _ = timeout_handle.set_read_timeout(Some(remaining));
     };
-    let head = match read_console_head(&mut reader, deadline, &mut set_timeout) {
-        Ok(Some(head)) => head,
+    let (head, rest) = match read_console_head(&mut reader, deadline, &mut set_timeout) {
+        Ok(Some(pair)) => pair,
         Ok(None) => return,
         Err(status) => {
             let body: &[u8] = match status {
@@ -1007,7 +1950,7 @@ fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) 
                 431 => b"request header too large\n",
                 _ => b"bad request\n",
             };
-            write_console_response(&mut stream, status, "text/plain; charset=utf-8", body);
+            write_console_response(&mut stream, status, "text/plain; charset=utf-8", body, &[]);
             return;
         }
     };
@@ -1019,44 +1962,122 @@ fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) 
             403,
             "text/plain; charset=utf-8",
             b"host khong thuoc loopback\n",
+            &[],
         );
         return;
     }
-    // Sổ đọc tươi mỗi request; chưa có file = chưa có site thật, lỗi khác
-    // thì trả 500 (đủ header bảo mật như đường chính) thay vì giả lập dữ liệu.
-    let store_text = match std::fs::read_to_string(store_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            write_console_response(
-                &mut stream,
-                500,
-                "application/json",
-                b"{\"error\":\"registry-unreadable\"}",
-            );
+    if head.header("transfer-encoding").is_some() {
+        let (status, content_type, body, extra) =
+            error_reply(400, "bad-request", "Dữ liệu gửi lên chưa đúng định dạng.");
+        write_console_response(&mut stream, status, content_type, &body, &extra);
+        return;
+    }
+    let content_len = match head.header("content-length") {
+        Some(text) => match text.parse::<usize>() {
+            Ok(len) => len,
+            Err(_) => {
+                let (status, content_type, body, extra) =
+                    error_reply(400, "bad-request", "Dữ liệu gửi lên chưa đúng định dạng.");
+                write_console_response(&mut stream, status, content_type, &body, &extra);
+                return;
+            }
+        },
+        None => 0,
+    };
+    if content_len > MAX_BODY_BYTES {
+        let (status, content_type, body, extra) =
+            error_reply(413, "too-large", "Dữ liệu gửi lên quá lớn.");
+        write_console_response(&mut stream, status, content_type, &body, &extra);
+        return;
+    }
+    let body = match read_console_body(&mut reader, rest, content_len, deadline, &mut set_timeout) {
+        Ok(body) => body,
+        Err(status) => {
+            let text: &[u8] = if status == 408 {
+                b"request timeout\n"
+            } else {
+                b"bad request\n"
+            };
+            write_console_response(&mut stream, status, "text/plain; charset=utf-8", text, &[]);
             return;
         }
     };
-    let (status, content_type, body) =
-        console_route(&head.method, &head.path, store_text.as_deref());
-    write_console_response(&mut stream, status, content_type, &body);
+    // Thao tác ghi: Origin phải cùng Host (nếu trình duyệt gửi) và thân
+    // phải là JSON — form chéo trang không đặt được hai thứ này.
+    if head.method == "POST" {
+        if !origin_matches_host(head.header("origin"), head.host.as_deref()) {
+            let (status, content_type, body, extra) =
+                error_reply(403, "origin", "Yêu cầu từ trang khác bị từ chối.");
+            write_console_response(&mut stream, status, content_type, &body, &extra);
+            return;
+        }
+        let json = head
+            .header("content-type")
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+            .unwrap_or(false);
+        if !json {
+            let (status, content_type, body, extra) =
+                error_reply(400, "bad-request", "Dữ liệu gửi lên chưa đúng định dạng.");
+            write_console_response(&mut stream, status, content_type, &body, &extra);
+            return;
+        }
+    }
+    let (status, content_type, body, extra) = console_dispatch(&ctx, &head, &body, &source_ip);
+    write_console_response(&mut stream, status, content_type, &body, &extra);
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
 }
 
 fn run_console(store: &str, addr: &str) {
+    let accounts = auth::load_accounts(store)
+        .unwrap_or_else(|e| panic!("không nạp được tài khoản console: {e}"));
+    // Tuỳ chọn vận hành (lab có thể rút ngắn để kiểm chứng hết hạn/khoá):
+    // SDWAN_SESSION_TTL_SECS, SDWAN_LOCK_THRESHOLD, SDWAN_LOCK_SECS,
+    // SDWAN_CONSOLE_SECURE_COOKIE=1 khi đặt sau reverse proxy TLS.
+    let (state, setup_code) = auth::AuthState::new(
+        !accounts.is_empty(),
+        env_u64("SDWAN_SESSION_TTL_SECS", auth::DEFAULT_SESSION_TTL_SECS),
+        env_u64("SDWAN_LOCK_THRESHOLD", auth::DEFAULT_LOCK_THRESHOLD as u64) as u32,
+        env_u64("SDWAN_LOCK_SECS", auth::DEFAULT_LOCK_SECS),
+    );
     let listener = TcpListener::bind(addr).expect("bind console");
     let loopback = listener
         .local_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
     println!(
-        "SDWANLITE console {} (chi doc, lab) http://{addr}/",
+        "SDWANLITE console {} (co dang nhap/phan quyen, lab) http://{addr}/",
         env!("CARGO_PKG_VERSION")
     );
+    if let Some(code) = setup_code {
+        println!("CHUA CO TAI KHOAN QUAN TRI.");
+        println!("Ma thiet lap mot lan (het han sau 60 phut): {code}");
+        println!("Mo console, nhap ma nay de tao tai khoan quan tri dau tien. Khong chia se ma.");
+    }
     if !loopback {
         eprintln!(
-            "CANH BAO: console chua co dang nhap/phan quyen, dang nghe ngoai localhost ({addr}) — chi dung lab"
+            "CANH BAO: console dang nghe ngoai localhost ({addr}) qua HTTP chua ma hoa — chi dung lab, hoac dat sau reverse proxy TLS"
         );
     }
+    let ctx = Arc::new(ConsoleCtx {
+        store: store.to_string(),
+        auth: Mutex::new(state),
+        secure_cookie_env: std::env::var("SDWAN_CONSOLE_SECURE_COOKIE")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+    });
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
@@ -1067,9 +2088,9 @@ fn run_console(store: &str, addr: &str) {
                 }
                 active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let active_done = Arc::clone(&active);
-                let store = store.to_string();
+                let ctx = Arc::clone(&ctx);
                 std::thread::spawn(move || {
-                    handle_console(tcp, &store, loopback);
+                    handle_console(tcp, ctx, loopback);
                     active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
             }
@@ -1102,7 +2123,7 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("console") {
-        // console <store> [addr] — console lab chỉ đọc, mặc định localhost.
+        // console <store> [addr] — console lab có đăng nhập, mặc định localhost.
         let Some(store) = args.get(2) else {
             eprintln!("dùng: console <store> [addr]");
             std::process::exit(2);
@@ -1217,27 +2238,94 @@ mod tests {
     }
 
     #[test]
-    fn console_route_is_read_only_and_labelled() {
-        let (status, _, body) = console_route("POST", "/api/status", None);
-        assert_eq!(status, 405);
-        assert!(body.is_empty() || !String::from_utf8_lossy(&body).contains("edges"));
-        let (status, content_type, body) = console_route("GET", "/", None);
-        assert_eq!(status, 200);
-        assert!(content_type.starts_with("text/html"));
-        let html = String::from_utf8(body).unwrap();
+    fn console_html_has_login_demo_and_no_secrets() {
+        let html = CONSOLE_HTML;
         assert!(html.contains("DEMO"), "thiếu nhãn DEMO");
-        assert!(
-            html.contains("Chưa có đăng nhập"),
-            "thiếu cảnh báo đăng nhập"
-        );
+        assert!(html.contains("Đăng nhập"), "thiếu màn đăng nhập");
         assert!(
             html.contains("Chưa có site thật"),
             "thiếu trạng thái trống thật"
         );
-        let (status, _, _) = console_route("GET", "/khong-co", None);
-        assert_eq!(status, 404);
-        let (status, _, _) = console_route("GET", "/api/status?x=1", None);
+        assert!(
+            !html.contains("$argon2"),
+            "HTML không được chứa băm mật khẩu"
+        );
+    }
+
+    #[test]
+    fn console_cookie_flags_and_origin_check() {
+        let plain = session_cookie_header("abc", 3600, false);
+        assert!(plain.contains("HttpOnly"), "{plain}");
+        assert!(plain.contains("SameSite=Strict"), "{plain}");
+        assert!(plain.contains("Max-Age=3600"), "{plain}");
+        assert!(
+            !plain.contains("Secure"),
+            "HTTP localhost không gắn Secure: {plain}"
+        );
+        let tls = session_cookie_header("abc", 3600, true);
+        assert!(tls.contains("; Secure"), "{tls}");
+        assert!(origin_matches_host(None, Some("127.0.0.1:51823")));
+        assert!(origin_matches_host(
+            Some("http://127.0.0.1:51823"),
+            Some("127.0.0.1:51823")
+        ));
+        assert!(!origin_matches_host(
+            Some("https://evil.example"),
+            Some("127.0.0.1:51823")
+        ));
+        assert!(!origin_matches_host(Some("null"), Some("127.0.0.1:51823")));
+    }
+
+    #[test]
+    fn console_dispatch_blocks_unauthenticated_api() {
+        let dir = std::env::temp_dir().join(format!("sdwan-dispatch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("reg.tsv").to_string_lossy().to_string();
+        let (state, setup) = auth::AuthState::new(false, 3600, 5, 300);
+        assert!(setup.is_some());
+        let ctx = ConsoleCtx {
+            store,
+            auth: Mutex::new(state),
+            secure_cookie_env: false,
+        };
+        let head = |method: &str, path: &str| ConsoleHead {
+            method: method.to_string(),
+            path: path.to_string(),
+            host: Some("127.0.0.1".to_string()),
+            headers: std::collections::HashMap::new(),
+        };
+        // Chưa đăng nhập: API dữ liệu bị chặn, /api/me báo cần thiết lập.
+        assert_eq!(
+            console_dispatch(&ctx, &head("GET", "/api/status"), b"", "127.0.0.1").0,
+            401
+        );
+        assert_eq!(
+            console_dispatch(&ctx, &head("GET", "/api/users"), b"", "127.0.0.1").0,
+            401
+        );
+        let (status, _, body, _) =
+            console_dispatch(&ctx, &head("GET", "/api/me"), b"", "127.0.0.1");
         assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("setup_required"));
+        // Sai phương thức/đường lạ.
+        assert_eq!(
+            console_dispatch(&ctx, &head("POST", "/api/status"), b"{}", "127.0.0.1").0,
+            405
+        );
+        assert_eq!(
+            console_dispatch(&ctx, &head("GET", "/khong-co"), b"", "127.0.0.1").0,
+            404
+        );
+        // Đăng nhập sai khi chưa có tài khoản: lỗi chung chung, không lộ tồn tại.
+        let (status, _, body, _) = console_dispatch(
+            &ctx,
+            &head("POST", "/api/login"),
+            br#"{"username":"admin","password":"sai-mat-khau-dai"}"#,
+            "127.0.0.1",
+        );
+        assert_eq!(status, 401);
+        assert!(String::from_utf8_lossy(&body).contains("invalid-credentials"));
     }
 
     #[test]
@@ -1291,7 +2379,7 @@ mod tests {
             req.push_str(&format!("X-Test-{i}: 1\r\n"));
         }
         req.push_str("\r\n");
-        let head = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
+        let (head, _) = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
             .unwrap()
             .expect("32 header phải qua");
         assert_eq!(head.host.as_deref(), Some("localhost:51823"));
@@ -1311,7 +2399,7 @@ mod tests {
         assert_eq!(err, 408);
         // Còn hạn: timeout đặt cho socket không vượt quá thời gian còn lại.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        let head = read_console_head(&mut &req[..], deadline, &mut set_timeout)
+        let (head, _) = read_console_head(&mut &req[..], deadline, &mut set_timeout)
             .unwrap()
             .expect("trong hạn phải qua");
         assert_eq!(head.method, "GET");

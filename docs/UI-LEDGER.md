@@ -1,14 +1,15 @@
 # Sổ lệch UI — console lab
 
 Ảnh chụp lại ngày 2026-12-26 bằng Chromium headless (Chrome for Testing
-159.0.8154.6) từ đúng file HTML nhúng trong controller, phục vụ kèm
-`/api/status` trống (chưa có site thật, có trường `version` như API thật để
-badge/footer lấy số phiên bản từ API) để kiểm trạng thái trống thật.
-Endpoint thật của controller được kiểm riêng trong `scripts/lab-test.sh`.
-Ảnh lưu trong cây làm việc tại `docs/screenshots/` (4 ảnh, tổng 254.069
-byte sau khi nén bảng màu): desktop 1280px + điện thoại 390px, sáng + tối.
-Ảnh PNG không đẩy lên GitHub trong vòng này vì đường đẩy hiện tại chỉ nhận
-file văn bản UTF-8; ảnh vẫn là bằng chứng kèm hồ sơ lab.
+159.0.8154.6) từ console thật của controller: khởi động console với sổ đăng
+ký lab hai site (hub, branch-a), tạo admin bằng mã thiết lập một lần, tạo
+thêm tài khoản chỉ xem, đăng nhập bằng chính form trên giao diện rồi chụp.
+Ảnh lưu trong cây làm việc tại `docs/screenshots/` (8 ảnh, tổng 552026
+byte sau khi nén bảng màu): màn đăng nhập + bảng điều khiển sau đăng nhập,
+desktop 1280px + điện thoại 390px, sáng + tối. Ảnh PNG không đẩy lên GitHub
+trong vòng này vì đường đẩy hiện tại chỉ nhận file văn bản UTF-8; ảnh vẫn
+là bằng chứng kèm hồ sơ lab. Endpoint và phân quyền được kiểm riêng trong
+`scripts/lab-test.sh`.
 
 | # | Điểm kiểm | Kết quả | Đã sửa |
 |---|---|---|---|
@@ -24,6 +25,11 @@ file văn bản UTF-8; ảnh vẫn là bằng chứng kèm hồ sơ lab.
 | 10 | Logo ở 16/32/128px | Favicon rõ ở 16px nhờ nền đậm; logo rõ ở 32/128px cả sáng/tối | Đường dự phòng chấm thưa trông rời nút đích → đổi nét đứt rõ hơn |
 | 11 | Logo điện thoại 390px rơi một mình một hàng trên tiêu đề (QC độc lập phát hiện) | Đã sửa, chụp lại kiểm chứng: logo cùng hàng tiêu đề | Gom logo + tiêu đề vào khối `.brand` flex, điện thoại logo 40px |
 | 12 | Caption bảng lệch mép so với tiêu đề mục (thụt 16px, QC độc lập phát hiện) | Đã sửa, chụp lại kiểm chứng: caption thẳng mép trái tiêu đề mục | `caption` padding trái 16px → 0 |
+| 13 | Màn đăng nhập desktop/điện thoại sáng/tối (0.2.0) | Thẻ đăng nhập căn giữa desktop, tràn đủ chiều ngang điện thoại, một nút chính, nhãn trường rõ | — |
+| 14 | Badge phiên bản ở màn đăng nhập thiếu số (0.2.0, tự phát hiện khi xem ảnh) | Đã sửa, chụp lại: badge hiện đúng số phiên bản trước khi đăng nhập | `/api/me` trả kèm `version` cả khi 401, giao diện đọc số từ đó |
+| 15 | Caption "Tài khoản hiện có" bị cắt nét chữ đầu (0.2.0) | Đã sửa, chụp lại kiểm chứng | `caption` thêm padding trái 2px |
+| 16 | Cột quyền bảng tài khoản quá rộng, badge trôi giữa cột (0.2.0) | Đã sửa, chụp lại: cột tên 55%, cột quyền cân đối | `table.users th:first-child{width:55%}` |
+| 17 | Header sau đăng nhập: tên người dùng + nhãn quyền + 3 nút | Desktop xếp hàng thứ hai căn phải, thẳng mép; điện thoại nút chia đều, "Tải lại trạng thái" xuống hai dòng nhưng cao bằng nhau | Chấp nhận: giữ nhãn rõ nghĩa thay vì rút ngắn |
 
 Chưa kiểm: trình duyệt trên điện thoại thật, trình đọc màn hình thật, máy
 người dùng cuối. Ảnh Chromium headless không thay các kiểm tra đó.

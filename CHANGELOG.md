@@ -3,6 +3,38 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.2.0] — lab preview (2026-12-26)
+
+Thêm đăng nhập/phân quyền cho console, vẫn là bản lab, chưa pilot mạng thật.
+
+Đã có, kèm bằng chứng:
+
+- Tài khoản admin/chỉ xem: admin đầu tiên tạo bằng mã thiết lập một lần in
+  ở console máy chủ (hết hạn 60 phút, không mật khẩu mặc định), mật khẩu băm
+  Argon2id bằng thư viện chuẩn, file tài khoản quyền 0600 ghi nguyên tử.
+  Bằng chứng: test trong `crates/controller`, `scripts/lab-test.sh`.
+- Phiên đăng nhập cookie HttpOnly + SameSite=Strict (thêm Secure khi chạy
+  sau TLS), token phiên ngẫu nhiên chỉ lưu dạng băm phía máy chủ, hết hạn,
+  đăng xuất huỷ phiên, đổi mật khẩu huỷ mọi phiên của tài khoản. Thao tác
+  ghi yêu cầu CSRF token; tài khoản chỉ xem bị chặn ghi ở phía máy chủ.
+  Bằng chứng: `scripts/lab-test.sh`.
+- Chống dò mật khẩu: khoá tạm sau 5 lần sai, lỗi đăng nhập không lộ tài
+  khoản có tồn tại hay không. Audit log đăng nhập thành/bại, tạo tài
+  khoản, đổi quyền/mật khẩu, xoá tài khoản — không mật khẩu/token. Bằng
+  chứng: `scripts/lab-test.sh`.
+- Giao diện đăng nhập/thiết lập đầu tiên, trạng thái người dùng/đăng xuất,
+  quản trị tài khoản tối thiểu cho admin, tiếng đời thường, desktop/điện
+  thoại sáng/tối, DEMO tách rõ. Bằng chứng: ảnh chụp Chromium headless lưu
+  kèm hồ sơ lab tại `docs/screenshots/`, sổ lệch `docs/UI-LEDGER.md`.
+- Kiểm chứng lab dùng cổng động và tự dọn tiến trình/cổng, tránh flake cổng
+  cố định. Bằng chứng: `scripts/verify.sh` (9 bước).
+
+Chưa có / chưa chứng minh: TLS tích hợp cho console (hiện HTTP localhost
+lab, phơi mạng cần reverse proxy TLS), pilot mạng thật, áp overlay và QoS
+lên interface thật của thiết bị, kiểm thử bảo mật (pentest) độc lập. Pilot
+vẫn BLOCK chờ interface thật, pentest theo Rules of Engagement và phê duyệt
+riêng.
+
 ## [0.1.0] — lab preview (2026-12-26)
 
 Bản xem trước đầu tiên, chạy trong lab, chưa pilot mạng chi nhánh thật.
