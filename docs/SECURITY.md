@@ -1,0 +1,12 @@
+# Bảo mật
+
+- Không tự chế mã hoá. Overlay WireGuard; kênh điều khiển TLS với xác thực
+  hai chiều; cấu hình và bản cập nhật ký số, chống hạ cấp phiên bản.
+- Danh tính edge: khoá riêng sinh tại thiết bị, không rời thiết bị;
+  controller chỉ giữ khoá công khai. Thu hồi danh tính phải làm được ngay.
+- Phân quyền theo vai trò, audit log mọi thay đổi chính sách, phê duyệt
+- Secret: không trong log, argv, HTML/JS, repo. File secret quyền 0600.
+- Edge mặc định chặn inbound; quản trị chỉ qua kênh điều khiển đã xác thực.
+  Critical/High chưa vá thì BLOCK phát hành.
+- Riêng tư: telemetry chỉ gồm số đo mạng cần thiết; nhận diện ứng dụng sâu
+  phải khai báo rõ dữ liệu thu thập và cho phép tắt.
