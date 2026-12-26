@@ -16,15 +16,20 @@ CODE1="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"
 CODE2="$(./target/debug/sdwan-controller issue-code "$STORE" branch-a edge-2)"
 EDGE="./target/debug/sdwan-edge"
 # Khoá sai không được đốt mã đúng.
-OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 bad-key "$TMP/hub.cert" "$TMP/hub.key")"
+OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 bad-key "$TMP/hub.cert" "$TMP/hub.key" || true)"
 test "$OUT" = "ERR invalid-public-key"
 OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" 203.0.113.10:51820)"
 test "$OUT" = "OK 10.77.0.1"
 OUT="$(SDWAN_ENROLL_CODE="$CODE2" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-a edge-2 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB= "$TMP/br.cert" "$TMP/br.key")"
 test "$OUT" = "OK 10.77.0.2"
 # Dùng lại mã bị từ chối.
-OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key")"
+OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" || true)"
 test "$OUT" = "ERR invalid-or-expired-code"
+# Enroll bị từ chối phải thoát khác 0 để tự động hoá không tưởng thành công.
+if SDWAN_ENROLL_CODE=wrong $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" >/dev/null; then
+  echo "FAIL: enroll sai mã vẫn thoát 0" >&2
+  exit 1
+fi
 echo LAB-PRIVATE >"$TMP/wg.key"
 $EDGE wg-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/wg.conf"
 grep -q 'AllowedIPs = 10.77.0.2/32' "$TMP/wg.conf"

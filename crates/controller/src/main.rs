@@ -69,43 +69,72 @@ impl Registry {
             allocator: OverlayAllocator::default(),
             store_path: store_path.to_string(),
         };
-        if let Ok(text) = std::fs::read_to_string(format!("{store_path}.codes.tsv")) {
-            for line in text.lines() {
-                let f: Vec<&str> = line.split('\t').collect();
-                if f.len() == 4 {
-                    if let Ok(exp) = f[3].parse::<u64>() {
-                        reg.codes.push(PendingCode {
-                            site: f[0].to_string(),
-                            edge: f[1].to_string(),
-                            code_hash_hex: f[2].to_string(),
-                            expires_unix: exp,
-                        });
-                    }
-                }
+        // Một file duy nhất: dòng edge, rồi "#codes", rồi dòng mã.
+        // Dòng hỏng = dừng ồn ào kèm số dòng, không bỏ qua lặng lẽ
+        // (bỏ qua sẽ cấp trùng địa chỉ overlay).
+        let text = match std::fs::read_to_string(store_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return reg,
+            Err(e) => panic!("không đọc được sổ đăng ký {store_path}: {e}"),
+        };
+        let mut in_codes = false;
+        let mut seen_ips = std::collections::BTreeSet::new();
+        for (idx, line) in text.lines().enumerate() {
+            let lineno = idx + 1;
+            if line.is_empty() {
+                continue;
             }
-        }
-        if let Ok(text) = std::fs::read_to_string(store_path) {
-            for line in text.lines() {
-                let f: Vec<&str> = line.split('\t').collect();
-                if f.len() == 5 || f.len() == 6 {
-                    let rec = EdgeRecord {
-                        site: f[0].to_string(),
-                        edge: f[1].to_string(),
-                        public_key: f[2].to_string(),
-                        overlay_ip: f[3].to_string(),
-                        endpoint: if f[4] == "-" {
-                            None
-                        } else {
-                            Some(f[4].to_string())
-                        },
-                        cert_fingerprint: if f.len() == 6 && f[5] != "-" {
-                            Some(f[5].to_string())
-                        } else {
-                            None
-                        },
-                    };
-                    reg.allocator.observe(&rec.overlay_ip);
-                    reg.edges.insert((rec.site.clone(), rec.edge.clone()), rec);
+            if line == "#codes" {
+                in_codes = true;
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if in_codes {
+                if f.len() != 4 {
+                    panic!("sổ đăng ký hỏng dòng {lineno}: mã chờ cần 4 trường");
+                }
+                let exp = f[3].parse::<u64>().unwrap_or_else(|_| {
+                    panic!("sổ đăng ký hỏng dòng {lineno}: hạn mã không phải số")
+                });
+                reg.codes.push(PendingCode {
+                    site: f[0].to_string(),
+                    edge: f[1].to_string(),
+                    code_hash_hex: f[2].to_string(),
+                    expires_unix: exp,
+                });
+            } else {
+                if f.len() != 5 && f.len() != 6 {
+                    panic!("sổ đăng ký hỏng dòng {lineno}: edge cần 5-6 trường");
+                }
+                let rec = EdgeRecord {
+                    site: f[0].to_string(),
+                    edge: f[1].to_string(),
+                    public_key: f[2].to_string(),
+                    overlay_ip: f[3].to_string(),
+                    endpoint: if f[4] == "-" {
+                        None
+                    } else {
+                        Some(f[4].to_string())
+                    },
+                    cert_fingerprint: if f.len() == 6 && f[5] != "-" {
+                        Some(f[5].to_string())
+                    } else {
+                        None
+                    },
+                };
+                if !seen_ips.insert(rec.overlay_ip.clone()) {
+                    panic!(
+                        "sổ đăng ký hỏng dòng {lineno}: trùng địa chỉ overlay {}",
+                        rec.overlay_ip
+                    );
+                }
+                reg.allocator.observe(&rec.overlay_ip);
+                if reg
+                    .edges
+                    .insert((rec.site.clone(), rec.edge.clone()), rec)
+                    .is_some()
+                {
+                    panic!("sổ đăng ký hỏng dòng {lineno}: trùng site/edge");
                 }
             }
         }
@@ -113,6 +142,9 @@ impl Registry {
     }
 
     fn save(&self) -> std::io::Result<()> {
+        // Sổ + mã trong MỘT file, một lần rename nguyên tử, fsync trước
+        // rename và sync thư mục sau: không còn khe mã dùng lại được
+        // khi lưu thất bại một nửa.
         let mut text = String::new();
         for rec in self.edges.values() {
             text.push_str(&format!(
@@ -125,21 +157,26 @@ impl Registry {
                 rec.cert_fingerprint.as_deref().unwrap_or("-")
             ));
         }
-        // Ghi nguyên tử: file tạm rồi đổi tên.
-        let tmp = format!("{}.tmp", self.store_path);
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.store_path)?;
-        let mut codes = String::new();
+        text.push_str("#codes\n");
         for c in &self.codes {
-            codes.push_str(&format!(
+            text.push_str(&format!(
                 "{}\t{}\t{}\t{}\n",
                 c.site, c.edge, c.code_hash_hex, c.expires_unix
             ));
         }
-        let codes_path = format!("{}.codes.tsv", self.store_path);
-        let tmp = format!("{codes_path}.tmp");
-        std::fs::write(&tmp, codes)?;
-        std::fs::rename(&tmp, &codes_path)
+        let tmp = format!("{}.tmp", self.store_path);
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.store_path)?;
+        if let Some(parent) = std::path::Path::new(&self.store_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(())
     }
 
     /// Kiểm tra và tiêu huỷ mã một lần cho đúng site/edge. Sai/hết hạn: giữ nguyên.
@@ -585,6 +622,26 @@ mod tests {
         let data = vec![b'a'; 100_000];
         let mut reader = std::io::BufReader::new(&data[..]);
         assert!(read_bounded_line(&mut reader, 8192).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "sổ đăng ký hỏng")]
+    fn load_rejects_malformed_line_loudly() {
+        let path = std::env::temp_dir().join("sdwan-test-malformed.tsv");
+        std::fs::write(&path, "hub\tedge-1\n").unwrap();
+        let _ = Registry::load(path.to_str().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "trùng địa chỉ overlay")]
+    fn load_rejects_duplicate_overlay_ip() {
+        let path = std::env::temp_dir().join("sdwan-test-dup.tsv");
+        std::fs::write(
+            &path,
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\nbranch\tedge-2\tBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t10.77.0.1\t-\t-\n",
+        )
+        .unwrap();
+        let _ = Registry::load(path.to_str().unwrap());
     }
 
     #[test]

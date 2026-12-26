@@ -349,8 +349,12 @@ fn enroll(
         Some(ep) => format!("ENROLL {site} {edge} {public_key} {code} {ep}"),
         None => format!("ENROLL {site} {edge} {public_key} {code}"),
     };
-    for line in controller_command(ctrl, pin, identity_cert, identity_key, &cmd) {
+    let lines = controller_command(ctrl, pin, identity_cert, identity_key, &cmd);
+    for line in &lines {
         println!("{line}");
+    }
+    if !lines.iter().any(|l| l.starts_with("OK ")) {
+        std::process::exit(1);
     }
 }
 
@@ -391,11 +395,14 @@ fn wg_config(
             });
         }
     }
-    let me = peers
+    let Some(me) = peers
         .iter()
         .find(|p| p.site == site && p.edge == edge)
-        .expect("edge chưa đăng ký với controller — chạy enroll trước")
-        .clone();
+        .cloned()
+    else {
+        eprintln!("ERR edge chưa đăng ký hoặc không xác thực được với controller");
+        std::process::exit(1);
+    };
     print!(
         "{}",
         render_wireguard_config(&me, &peers, &private_key, 51820)
