@@ -1,7 +1,0 @@
-global:
-  scrape_interval: 15s
-
-scrape_configs:
-  - job_name: sdwanlite
-    static_configs:
-      - targets: ['sdwanlite:18080']

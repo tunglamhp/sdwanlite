@@ -3,7 +3,7 @@
 > **Trạng thái:** tài liệu mục tiêu/thiết kế. Tính năng chỉ được coi là đã có khi ROADMAP đánh dấu kèm bằng chứng test/lab; phần còn lại là chưa triển khai.
 
 
-Ngày chốt nền: 2026-12-26. Giám đốc: Bé Tuyến.
+Ngày chốt nền: 2026-12-26.
 
 ## Thành phần
 
