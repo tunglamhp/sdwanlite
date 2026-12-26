@@ -28,8 +28,12 @@
 //!   audit/seen/lịch sử/khoá ký/chứng chỉ kèm manifest SHA-256 từng
 //!   file và checksum toàn gói trong phần rõ; gói cũ chưa mã hoá vẫn
 //!   đọc được kèm cảnh báo. Khôi phục kiểm chứng trước/sau, ghi nguyên
-//!   tử từng file, lỗi thì quay về trạng thái trước khôi phục. Dừng
-//!   controller/console trước khi khôi phục.
+//!   tử từng file, lỗi thì quay về trạng thái trước khôi phục. Controller
+//!   và console giữ khoá chia sẻ `<store>.<vai>.running.lock` suốt đời
+//!   tiến trình; khôi phục khi còn tiến trình cùng sổ đang chạy bị từ
+//!   chối fail-closed (audit `controller_restore_blocked`, chưa chạm
+//!   thành phần nào) kèm hướng dẫn dừng rồi chạy lại — xem
+//!   `try_acquire_restore_locks`.
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + mạng site (dòng SITE:
 //!   LAN/MTU/DNS từng site, khi đã khai) + peer, dòng SIGNATURE, END.
@@ -1073,6 +1077,90 @@ fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
         .open(format!("{store}.lock"))?;
     file.lock()?;
     Ok(file)
+}
+
+// ---- Khoá "đang chạy" theo vai: khôi phục an toàn khi tiến trình sống ----
+// Controller và console giữ trạng thái trong bộ nhớ (sổ đăng ký, tài
+// khoản, phiên, khoá ký, chứng chỉ TLS) nên ghi đè file dưới chân chúng
+// sẽ làm đĩa và bộ nhớ lệch nhau. Mỗi vai giữ một khoá chia sẻ (shared
+// flock) trên `<store>.<vai>.running.lock` suốt đời tiến trình, lấy
+// TRƯỚC khi nạp bất kỳ trạng thái nào. `restore` phải lấy được khoá độc
+// quyền (exclusive, không chờ) trên cả hai file và giữ tới khi ghi audit
+// xong; không lấy được nghĩa là còn tiến trình cùng sổ đang chạy (hoặc
+// đang khởi động) nên khôi phục bị từ chối fail-closed, chưa chạm thành
+// phần nào của gói. Ngược lại tiến trình khởi động trong lúc khôi phục
+// sẽ chờ ở khoá chia sẻ rồi mới nạp trạng thái đã khôi phục, không nạp
+// nửa chừng. Khoá file do nhân hệ điều hành giữ nên tiến trình chết
+// (kể cả crash/kill -9) tự nhả khoá, không còn pidfile cũ gây chặn oan;
+// dòng pid ghi trong file chỉ để vận hành viên tham khảo, có thể cũ.
+// Giới hạn trung thực: chỉ phát hiện tiến trình bản có cơ chế này
+// (0.9.0 trở đi) trên cùng máy/cùng hệ file hỗ trợ flock; tiến trình
+// bản cũ đang chạy vẫn phải dừng thủ công trước khi khôi phục.
+fn running_lock_path(store: &str, role: &str) -> String {
+    format!("{store}.{role}.running.lock")
+}
+
+fn open_running_lock(store: &str, role: &str) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(running_lock_path(store, role))
+}
+
+/// Lấy khoá chia sẻ "đang chạy" cho vai này và giữ suốt đời tiến trình
+/// (người gọi giữ `File` trả về tới khi thoát). Nếu khôi phục đang giữ
+/// khoá độc quyền thì chờ nó xong rồi mới nạp trạng thái.
+fn acquire_running_lock(store: &str, role: &str) -> std::fs::File {
+    let file = open_running_lock(store, role)
+        .unwrap_or_else(|e| panic!("không mở được khoá đang chạy ({role}): {e}"));
+    match file.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "đang chờ khôi phục trên cùng sổ kết thúc trước khi {role} nạp trạng thái..."
+            );
+            file.lock_shared()
+                .unwrap_or_else(|e| panic!("không lấy được khoá đang chạy ({role}): {e}"));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            panic!("không lấy được khoá đang chạy ({role}): {e}")
+        }
+    }
+    // Pid tham khảo cho vận hành viên; flock mới là bằng chứng đang chạy.
+    let _ = writeln!(&file, "{} {role}", std::process::id());
+    file
+}
+
+/// Thử lấy khoá độc quyền cả hai vai cho khôi phục. Lỗi trả về là thông
+/// điệp sẵn cho vận hành viên: vai nào đang chạy, hoặc lỗi khoá thật.
+fn try_acquire_restore_locks(store: &str) -> Result<Vec<std::fs::File>, String> {
+    let mut held = Vec::new();
+    for role in ["controller", "console"] {
+        let file = open_running_lock(store, role)
+            .map_err(|e| format!("không mở được khoá đang chạy ({role}): {e}"))?;
+        match file.try_lock() {
+            Ok(()) => held.push(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{role} đang chạy trên cùng sổ (khoá {} đang bị giữ); \
+                     dừng controller/console trước (Ctrl-C hoặc dừng dịch vụ), \
+                     xác nhận tiến trình đã thoát rồi chạy lại restore; \
+                     chưa thành phần nào bị chạm",
+                    running_lock_path(store, role)
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!(
+                    "không khoá được trạng thái đang chạy ({role}): {e}; chưa chạm đĩa"
+                ));
+            }
+        }
+    }
+    Ok(held)
 }
 
 /// Đọc một dòng với trần cứng bộ nhớ: không bao giờ cấp phát quá limit+1.
@@ -2783,6 +2871,30 @@ fn restore_cli(store: &str, src: &str) {
         }
     };
     warn_plain_legacy(kind);
+    // Fail-closed khi controller/console cùng sổ đang chạy: chúng giữ
+    // trạng thái bộ nhớ, ghi đè file lúc này sẽ làm đĩa/bộ nhớ lệch và
+    // lần ghi sau của chúng có thể đè mất bản khôi phục. Khoá độc quyền
+    // giữ tới sau khi ghi audit; tiến trình khởi động giữa chừng chờ ở
+    // khoá chia sẻ rồi mới nạp trạng thái đã khôi phục.
+    let _running_locks = match try_acquire_restore_locks(store) {
+        Ok(locks) => locks,
+        Err(message) => {
+            // Audit cố gắng ghi vết lần bị chặn (chỉ thêm dòng audit,
+            // không chạm thành phần nào của gói); audit lỗi cũng vẫn
+            // từ chối khôi phục.
+            if let Err(e) = auth::append_audit_checked(
+                store,
+                "controller_restore_blocked",
+                "server-file",
+                kind.label(),
+                "blocked-running",
+            ) {
+                eprintln!("WARN không ghi được audit lần khôi phục bị chặn: {e}");
+            }
+            eprintln!("ERR khôi phục bị từ chối: {message}");
+            std::process::exit(1);
+        }
+    };
     let _lock = store_lock(store).expect("lock store for restore");
     let _alock = auth::accounts_lock(store).expect("lock accounts for restore");
     let paths = backup_members(store);
@@ -4276,6 +4388,10 @@ fn run_console(store: &str, addr: &str, use_tls: bool) {
         );
         std::process::exit(2);
     }
+    // Khoá đang chạy lấy trước khi nạp tài khoản/chứng chỉ: khôi phục
+    // cùng sổ sẽ bị từ chối trong lúc console sống, và console khởi
+    // động giữa khôi phục chờ xong mới nạp trạng thái.
+    let _running_lock = acquire_running_lock(store, "console");
     let accounts = auth::load_accounts(store)
         .unwrap_or_else(|e| panic!("không nạp được tài khoản console: {e}"));
     // Tuỳ chọn vận hành (lab có thể rút ngắn để kiểm chứng hết hạn/khoá):
@@ -4525,6 +4641,10 @@ fn main() {
         .get(2)
         .map(String::as_str)
         .unwrap_or("controller-registry.tsv");
+    // Khoá đang chạy lấy trước khi nạp chứng chỉ/khoá ký/sổ: khôi phục
+    // cùng sổ bị từ chối trong lúc controller sống, controller khởi
+    // động giữa khôi phục chờ xong mới nạp trạng thái.
+    let _running_lock = acquire_running_lock(store, "controller");
     let (cert_der, key_der) = load_or_create_cert(store);
     println!("cert-sha256 {}", sha256_hex(&cert_der));
     let signing_seed = Arc::new(load_or_create_signing_seed(store));
@@ -4581,6 +4701,40 @@ mod tests {
         let data = vec![b'a'; 100_000];
         let mut reader = std::io::BufReader::new(&data[..]);
         assert!(read_bounded_line(&mut reader, 8192).is_err());
+    }
+
+    #[test]
+    fn restore_locks_blocked_while_role_running_then_free_after_drop() {
+        // flock tính theo file description nên khoá chia sẻ giữ trong
+        // chính tiến trình test cũng chặn khoá độc quyền của restore,
+        // đúng như tiến trình controller/console riêng đang chạy.
+        let dir =
+            std::env::temp_dir().join(format!("sdwan-test-running-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("reg.tsv").to_str().unwrap().to_string();
+        for role in ["controller", "console"] {
+            let running = acquire_running_lock(&store, role);
+            let err = try_acquire_restore_locks(&store)
+                .expect_err("restore must be blocked while a role is running");
+            assert!(err.contains(&format!("{role} đang chạy")), "{err}");
+            assert!(err.contains("dừng controller/console"), "{err}");
+            drop(running);
+            // Tiến trình thoát/crash nhả flock: restore lấy được cả hai.
+            let held = try_acquire_restore_locks(&store)
+                .expect("restore locks free after running process exits");
+            assert_eq!(held.len(), 2);
+            drop(held);
+        }
+        // Hai vai cùng chạy vẫn chỉ cần một vai chặn là đủ; cả hai
+        // thoát thì restore đi tiếp.
+        let a = acquire_running_lock(&store, "controller");
+        let b = acquire_running_lock(&store, "console");
+        assert!(try_acquire_restore_locks(&store).is_err());
+        drop(a);
+        assert!(try_acquire_restore_locks(&store).is_err());
+        drop(b);
+        assert!(try_acquire_restore_locks(&store).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

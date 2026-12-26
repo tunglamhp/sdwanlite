@@ -3,6 +3,41 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.9.0] — lab preview (2026-12-27)
+
+Đợt khôi phục an toàn khi tiến trình đang chạy + đo đường dữ liệu lab
+độc lập, vẫn bản lab, pilot mạng thật vẫn BLOCK.
+
+- Khôi phục fail-closed khi đang chạy: controller và console giữ khoá
+  chia sẻ (shared flock) `<store>.controller.running.lock` /
+  `<store>.console.running.lock` (0600) suốt đời tiến trình, lấy trước
+  khi nạp sổ/tài khoản/khoá ký/chứng chỉ. `restore` phải lấy được khoá
+  độc quyền không chờ trên cả hai file và giữ tới khi ghi audit xong;
+  còn tiến trình cùng sổ đang chạy thì bị từ chối trước khi chạm thành
+  phần nào, thông điệp nêu vai đang chạy + hướng dẫn dừng
+  controller/console, xác nhận đã thoát rồi chạy lại, audit ghi
+  `controller_restore_blocked` (chỉ thêm dòng audit). Tiến trình khởi
+  động giữa khôi phục chờ ở khoá chia sẻ rồi mới nạp trạng thái đã
+  khôi phục; tiến trình chết/crash tự nhả flock nên không chặn oan vì
+  file cũ (dòng pid trong file chỉ tham khảo). Giới hạn: chỉ phát hiện
+  tiến trình bản 0.9.0 trở đi trên cùng máy/hệ file hỗ trợ flock; tiến
+  trình bản cũ đang chạy vẫn phải dừng thủ công trước khi khôi phục.
+  Bằng chứng: test khoá theo vai, lab-test restore bị chặn khi
+  controller chạy và khi console chạy (sổ/tài khoản/khoá ký không lệch
+  byte) rồi dừng → khôi phục → enroll/report/đăng nhập, pentest lab.
+- Đo đường dữ liệu lab độc lập: lab network namespace thêm mục
+  data-plane-lab — UDP echo 300 gói/chiều ở 100 gói/giây, payload 152
+  byte, giữa hai namespace LAN qua overlay WireGuard thật (wg0 hai
+  edge), trước NAT/QoS/tải nền, báo RTT min/trung bình/p50/p95/max,
+  jitter (trung bình chênh lệch RTT liên tiếp theo thứ tự gói) và mất
+  gói kèm mẫu số từng chiều, cổng lab định trước mất gói tối đa 1%
+  (tối đa 3/300) và RTT trung bình dưới 50 mili-giây. Nhãn tách khỏi
+  số đo kênh điều khiển MEASURE và số edge tự báo REPORT; đây là số đo
+  veth trong một máy lab cách ly, không phải đo WAN/LAN thật và không
+  quét/chạm mạng thật. Số đo ở docs/LAB-MEASUREMENTS.md.
+- Ngân sách dung lượng giữ nguyên (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B); số đo máy vận hành ở docs/LAB-MEASUREMENTS.md.
+
 ## [0.8.0] — lab preview (2026-12-26)
 
 Đợt sao lưu mã hoá + đo độc lập từ controller, vẫn bản lab, pilot mạng

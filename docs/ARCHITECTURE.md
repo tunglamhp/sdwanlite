@@ -25,11 +25,14 @@ Ngày chốt nền: 2026-12-26.
      chọn đường/QoS/bảo mật cho từng edge.
    - Template theo loại chi nhánh, triển khai theo đợt, rollback một chạm.
    - Telemetry, cảnh báo, lịch sử chất lượng đường, báo cáo SLA (lab
-     0.8.0: REPORT jitter/đường nguồn edge tự báo + MEASURE/ECHO nonce
+     0.9.0: REPORT jitter/đường nguồn edge tự báo + MEASURE/ECHO nonce
      controller tự đo kênh điều khiển, lịch sử bền 30 ngày/50.000 mẫu
      tách nhãn nguồn, SLA 7 ngày kèm mẫu số; sao lưu mã hoá
      AES-256-GCM/Argon2id một file có manifest checksum + rollback
-     khi lỗi, gói rõ cũ đọc kèm cảnh báo).
+     khi lỗi, gói rõ cũ đọc kèm cảnh báo, khôi phục fail-closed khi
+     controller/console đang chạy qua khoá flock theo vai; đo đường
+     dữ liệu lab data-plane-lab qua overlay WireGuard trong namespace
+     cách ly, tách nhãn khỏi kênh điều khiển).
 
 3. **Console** (web)
    - Mục tiêu: trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời thường
