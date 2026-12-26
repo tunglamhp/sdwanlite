@@ -148,6 +148,16 @@ bằng chứng đo được mới sang phase sau.
   tư, chưa chạy ngoài. Dung lượng trong ngân sách cũ nhờ opt-level "z"
   đo lại nhỏ hơn "s" ở cây này. Chưa: pentest độc lập chạy thật, pháp
   lý dữ liệu cuối, thiết bị ARM thật, pilot BLOCK.
+- [x] Lịch sử chất lượng đường + sao lưu/khôi phục (0.7.0, lab, test +
+  verify 9/9 + pentest lab): REPORT jitter/đường, lịch sử bền 30 ngày/
+  50.000 mẫu 0600, SLA 7 ngày kèm mẫu số trên console, ảnh 8 tấm + sổ
+  lệch mục 28-30; backup/verify-backup/restore một file 0600 manifest
+  SHA-256, kiểm chứng trước/sau, rollback khi lỗi, lab vòng hỏng →
+  khôi phục → enroll/đăng nhập; thu nhỏ bù TLS 1.3 duy nhất + console
+  thu nhỏ lúc build + khoá file std + SHA-256 ring, ngân sách cũ giữ
+  nguyên. Gói pentest độc lập/DPIA cập nhật ở phạm vi riêng tư, chưa
+  chạy ngoài. Chưa: đo độc lập từ controller, sao lưu mã hoá/khôi phục
+  khi tiến trình đang chạy, thiết bị thật, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

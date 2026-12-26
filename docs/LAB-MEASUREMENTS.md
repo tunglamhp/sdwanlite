@@ -286,3 +286,31 @@ Pilot mạng thật vẫn BLOCK.
 - Console: cảnh báo thấy ngay 0 click sau đăng nhập, tự cập nhật 30
   giây, focus vào tiêu đề "Cần chú ý"; ảnh 8 tấm desktop 1280px/điện
   thoại 390px sáng/tối, không tràn ngang, mục tiêu chạm <44px: 0.
+
+## Lịch sử chất lượng đường + sao lưu/khôi phục (0.7.0, 2026-12-26, máy lab)
+
+- Test: 71/71 (controller 33 + core 34 + edge 4), lab đầu-cuối PASS,
+  lab network namespace trên máy vận hành PASS 28/28 (failover hội tụ
+  50 ms, thoại 400,82 → 0,75 ms), cargo audit sạch 0 lỗ hổng/70
+  dependency trên máy vận hành,
+  (gồm vòng backup → phá sổ/xoá tài khoản/lịch sử/khoá ký → restore →
+  enroll/report/đăng nhập), pentest lab hệ thống 44/44 + console 24/24
+  (gồm TLS 1.2 bị từ chối, gói sao lưu sửa/quyền rộng bị chặn).
+- Lịch sử đo: retention tối đa 30 ngày và 50.000 mẫu mới nhất, gộp mẫu
+  cùng đường trong 10 giây; SLA console 7 ngày kèm mẫu số. Số mẫu trong
+  ảnh chụp là dữ liệu lab ghi trực tiếp + REPORT thật, không phải đo
+  mạng thật.
+- Dung lượng release+strip: edge 1.547.192 → 1.476.584 B (ngân sách
+  1.560.000 B), controller 1.656.624 → 1.655.592 B (ngân sách
+  1.665.000 B), ngân sách không nới dù thêm tính năng. Thu nhỏ bù đo
+  từng bước trên cây này: bỏ tls12 của rustls (TLS 1.3 duy nhất)
+  controller −47.608 B/edge −59.672 B; console thu nhỏ lúc build
+  39.937 → 35.097 byte nhúng, controller −4.096 B; khoá file std thay
+  fs2 controller −1.432 B; SHA-256 ring thay crate sha2 riêng
+  controller −6.232 B/edge −5.984 B. SBOM 75 → 70 package.
+- Console: 8 ảnh Chromium headless desktop viewport 1280px/điện thoại
+  390px sáng/tối, không tràn ngang, mục tiêu chạm <44px: 0; sổ lệch
+  docs/UI-LEDGER.md mục 28-30.
+- Chưa chứng minh: đo độc lập từ controller (số đo edge tự báo), sao
+  lưu mã hoá tích hợp, khôi phục khi tiến trình đang chạy, trình duyệt
+  cũ chỉ TLS 1.2, thiết bị thật, pilot mạng thật vẫn BLOCK.

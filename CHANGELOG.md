@@ -3,6 +3,49 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.7.0] — lab preview (2026-12-26)
+
+Đợt lịch sử chất lượng đường + sao lưu/khôi phục controller, vẫn bản
+lab, pilot mạng thật vẫn BLOCK.
+
+- Lịch sử đo bền: REPORT mở rộng `[jitter_x10|-] [path]` (dạng cũ 2 số
+  vẫn nhận), controller ghi `<store>.history.tsv` 0600 nguyên tử dưới
+  khoá sổ; retention rõ tối đa 30 ngày và 50.000 mẫu mới nhất, mẫu cùng
+  đường trong 10 giây gộp thành mẫu mới nhất. Console thêm mục "Chất
+  lượng đường 7 ngày qua": tỉ lệ đạt (trễ < 150 mili-giây, mất gói <
+  2%) luôn kèm mẫu số ok/tổng lần đo, khoảng thời gian, trung bình
+  trễ/jitter/mất gói theo site/edge/đường; trống báo trống, lịch sử
+  hỏng báo chưa đọc được, dữ liệu mẫu vẫn tách nhãn riêng. Bằng chứng:
+  test controller (parse/prune/SLA mẫu số), lab-test (REPORT jitter/
+  đường thật, SLA qua API), pentest lab (jitter vượt trần/tên đường
+  traversal bị chặn, history 0600), ảnh docs/screenshots/ 8 ảnh, sổ
+  lệch docs/UI-LEDGER.md mục 28-30.
+- Sao lưu/khôi phục controller: `backup <store> <file>`,
+  `verify-backup <file>`, `restore <store> <file>` qua truy cập file
+  máy chủ, có audit. Một file 0600 (không ghi đè, khôi phục từ chối
+  quyền rộng hơn 0600) gồm sổ/tài khoản/audit/seen/lịch sử/khoá ký
+  (+prev/rotation)/chứng chỉ + khoá TLS/console, manifest SHA-256 từng
+  thành phần + checksum toàn gói, tên thành phần danh sách trắng.
+  Khôi phục kiểm checksum + ngữ nghĩa trước khi chạm đĩa, chụp trạng
+  thái hiện tại, ghi nguyên tử từng file, xoá thành phần vắng mặt
+  trong gói, kiểm chứng sau ghi, lỗi thì rollback về ảnh chụp. Seen/
+  lịch sử hỏng bị loại khỏi gói kèm cảnh báo thay vì chặn sao lưu toàn
+  bộ; sổ/tài khoản/khoá hỏng chặn cứng. Log chỉ in số file/số byte.
+  Dừng controller/console trước khi khôi phục. Bằng chứng: test
+  controller (roundtrip, sửa byte, traversal, thiếu sổ, DER nhị phân),
+  lab-test vòng backup → phá sổ/xoá tài khoản/lịch sử/khoá → restore →
+  enroll/report/đăng nhập còn chạy, pentest lab gói sửa/quyền rộng.
+- Thu nhỏ bù trong ngân sách cũ (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B, không nới): TLS 1.3 duy nhất (bỏ tls12 của
+  rustls; kênh điều khiển hai đầu đều của SDWANLITE, console cần trình
+  duyệt hỗ trợ TLS 1.3, pentest lab kiểm TLS 1.2 bị từ chối), console
+  thu nhỏ lúc build (nguồn giữ nguyên), khoá file của std thay fs2,
+  SHA-256 của ring thay crate sha2 riêng. Số đo cuối ở
+  docs/LAB-MEASUREMENTS.md.
+- Chuẩn bị pentest độc lập/pháp lý dữ liệu được cập nhật ở phạm vi
+  riêng tư theo tính năng mới (lịch sử đo, gói sao lưu chứa khoá);
+  chưa chạy pentest ngoài, chưa kết luận pháp lý cuối.
+
 ## [0.6.0] — lab preview (2026-12-26)
 
 Đợt cảnh báo chủ động + rà advisory + chuẩn bị pentest độc lập, vẫn bản

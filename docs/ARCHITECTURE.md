@@ -24,13 +24,17 @@ Ngày chốt nền: 2026-12-26.
      (thoại, ERP, thường) và SLA mong muốn; hệ thống dịch thành quy tắc
      chọn đường/QoS/bảo mật cho từng edge.
    - Template theo loại chi nhánh, triển khai theo đợt, rollback một chạm.
-   - Telemetry, cảnh báo, lịch sử chất lượng đường, báo cáo SLA.
+   - Telemetry, cảnh báo, lịch sử chất lượng đường, báo cáo SLA (lab
+     0.7.0: REPORT jitter/đường, lịch sử bền 30 ngày/50.000 mẫu, SLA
+     7 ngày kèm mẫu số; sao lưu/khôi phục một file có manifest
+     checksum + rollback khi lỗi).
 
 3. **Console** (web)
    - Mục tiêu: trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời thường
      trước, kỹ thuật sau. Hiện tại (lab): đăng nhập/phân quyền admin/chỉ
-     xem + audit log, chi nhánh/thiết bị thật; đường/ứng dụng là dữ liệu mẫu xem
-     trước. TLS tích hợp chứng chỉ tự sinh + vân tay để so khớp/ghim,
+     xem + audit log, chi nhánh/thiết bị thật, cảnh báo chủ động và SLA
+     đường thật; ứng dụng vẫn là dữ liệu mẫu xem trước tách nhãn. TLS
+     1.3 tích hợp chứng chỉ tự sinh + vân tay để so khớp/ghim,
      cookie Secure mặc định; HTTP rõ chỉ loopback khi chọn rõ.
    - Desktop + điện thoại, sáng/tối, cổng thiết kế tổng hợp v2.
 

@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 sdwan-core = { path = "../core" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# rcgen chỉ sinh chứng chỉ DER (không PEM); sha2 chỉ cần lõi băm.
-sha2 = { version = "0.10", default-features = false }
+# TLS 1.3 duy nhất (bỏ tls12): nhỏ hơn đo được, kênh điều khiển hai đầu
+# đều của SDWANLITE; console cần trình duyệt hỗ trợ TLS 1.3.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# rcgen chỉ sinh chứng chỉ DER (không PEM).
+# SHA-256 dùng ring (đã có sẵn cho TLS) thay crate sha2 riêng để nhỏ hơn.
+ring = { version = "0.17", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
-fs2 = "0.4"
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }

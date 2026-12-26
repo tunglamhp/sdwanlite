@@ -120,12 +120,32 @@
   sạch 0 lỗ hổng/75 dependency; CI rà advisory RustSec mỗi PR/push.
   Sạch chỉ đúng lúc rà, không phải cam kết vĩnh viễn. rustls 0.23.49,
   rustls-webpki 0.103.17.
-- Cảnh báo chủ động (lab): lần liên lạc xác thực + số đo REPORT lưu
-  `<store>.seen.tsv` 0600 dưới khoá file sổ; REPORT bắt buộc mTLS đúng
-  danh tính đã đăng ký, số đo dạng chuẩn trong trần (trễ 0..=10000
-  mili-giây, mất gói 0..=100%), giả mạo/ngoài trần bị chặn (pentest
-  lab). Console chỉ xuất trạng thái/tuổi liên lạc/số đo, không endpoint/
-  khoá/vân tay. Số đo là edge tự báo, chưa phải đo độc lập từ controller.
+- Cảnh báo chủ động + lịch sử đo (lab): lần liên lạc xác thực lưu
+  `<store>.seen.tsv`, lịch sử REPORT (trễ/jitter/mất gói/đường) lưu
+  `<store>.history.tsv`, cả hai 0600 dưới khoá file sổ; retention lịch
+  sử tối đa 30 ngày và 50.000 mẫu mới nhất, mẫu cùng đường trong 10
+  giây gộp một. REPORT bắt buộc mTLS đúng danh tính đã đăng ký, số đo
+  dạng chuẩn trong trần (trễ/jitter 0..=10000, mất gói 0..=100%), tên
+  đường dạng chuẩn, giả mạo/ngoài trần/traversal bị chặn (pentest lab).
+  Console xuất trạng thái + SLA 7 ngày kèm mẫu số, không endpoint/
+  khoá/vân tay; lịch sử hỏng báo chưa đọc được, không bịa tỉ lệ. Số đo
+  là edge tự báo, chưa phải đo độc lập từ controller; lịch sử không
+  chứa nội dung lưu lượng hay secret.
+- Sao lưu/khôi phục (lab): gói một file 0600 chứa khoá riêng + băm mật
+  khẩu nên phải bảo vệ như khoá; không ghi đè gói có sẵn, khôi phục từ
+  chối gói quyền rộng hơn 0600, manifest SHA-256 từng thành phần +
+  checksum toàn gói, tên thành phần danh sách trắng (không ghi ra
+  ngoài file trạng thái của store), kiểm ngữ nghĩa trước khi chạm đĩa,
+  ghi nguyên tử + kiểm chứng sau + rollback về ảnh chụp khi lỗi, audit
+  `controller_backup`/`controller_restore`, log không chứa secret.
+  Trần gói 16 MiB (mỗi thành phần 8 MiB). Seen/lịch sử hỏng bị loại
+  khỏi gói kèm cảnh báo; sổ/tài khoản/khoá hỏng chặn sao lưu. Dừng
+  controller/console trước khi khôi phục; gói chưa mã hoá — mã hoá khi
+  lưu trữ ngoài máy là trách nhiệm vận hành viên, chưa có sao lưu mã
+  hoá tích hợp.
+- TLS 1.3 duy nhất từ 0.7.0 (bỏ TLS 1.2): kênh điều khiển hai đầu đều
+  của SDWANLITE; console cần trình duyệt hỗ trợ TLS 1.3. Pentest lab
+  kiểm TLS 1.2 bị từ chối.
 - Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
   `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
   mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc
