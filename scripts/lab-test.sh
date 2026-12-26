@@ -15,22 +15,23 @@ test "${#PIN}" = 64
 CODE1="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"
 CODE2="$(./target/debug/sdwan-controller issue-code "$STORE" branch-a edge-2)"
 EDGE="./target/debug/sdwan-edge"
+echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= >"$TMP/wg.key"
+HUBPUB="$($EDGE wg-pubkey "$TMP/wg.key")"
 # Khoá sai không được đốt mã đúng.
 OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 bad-key "$TMP/hub.cert" "$TMP/hub.key" || true)"
 test "$OUT" = "ERR invalid-public-key"
-OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" 203.0.113.10:51820)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 "$HUBPUB" "$TMP/hub.cert" "$TMP/hub.key" 203.0.113.10:51820)"
 test "$OUT" = "OK 10.77.0.1"
-OUT="$(SDWAN_ENROLL_CODE="$CODE2" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-a edge-2 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB= "$TMP/br.cert" "$TMP/br.key")"
+OUT="$(SDWAN_ENROLL_CODE="$CODE2" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-a edge-2 AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= "$TMP/br.cert" "$TMP/br.key")"
 test "$OUT" = "OK 10.77.0.2"
 # Dùng lại mã bị từ chối.
-OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" || true)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE1" $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 "$HUBPUB" "$TMP/hub.cert" "$TMP/hub.key" || true)"
 test "$OUT" = "ERR invalid-or-expired-code"
 # Enroll bị từ chối phải thoát khác 0 để tự động hoá không tưởng thành công.
-if SDWAN_ENROLL_CODE=wrong $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$TMP/hub.cert" "$TMP/hub.key" >/dev/null; then
+if SDWAN_ENROLL_CODE=wrong $EDGE enroll 127.0.0.1:51822 "$PIN" hub edge-1 "$HUBPUB" "$TMP/hub.cert" "$TMP/hub.key" >/dev/null; then
   echo "FAIL: enroll sai mã vẫn thoát 0" >&2
   exit 1
 fi
-echo LAB-PRIVATE >"$TMP/wg.key"
 $EDGE wg-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/wg.conf"
 grep -q 'AllowedIPs = 10.77.0.2/32' "$TMP/wg.conf"
 # Giả mạo danh tính: chứng chỉ khác xin PEERS của hub phải bị từ chối.
@@ -45,12 +46,95 @@ kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
 ./target/debug/sdwan-controller 127.0.0.1:51822 "$STORE" >"$TMP/ctrl2.log" 2>&1 &
 CTRL_PID=$!
 sleep 1
-SDWAN_ENROLL_CODE="$CODE3" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-b edge-3 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= "$TMP/b.cert" "$TMP/b.key" >"$TMP/o3" &
+SDWAN_ENROLL_CODE="$CODE3" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-b edge-3 AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM= "$TMP/b.cert" "$TMP/b.key" >"$TMP/o3" &
 P3=$!
-SDWAN_ENROLL_CODE="$CODE4" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-c edge-4 DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD= "$TMP/c.cert" "$TMP/c.key" >"$TMP/o4" &
+SDWAN_ENROLL_CODE="$CODE4" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-c edge-4 BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ= "$TMP/c.cert" "$TMP/c.key" >"$TMP/o4" &
 P4=$!
 wait $P3; wait $P4
 grep -q '^OK 10.77.0.' "$TMP/o3"
 grep -q '^OK 10.77.0.' "$TMP/o4"
 test "$(cat "$TMP/o3")" != "$(cat "$TMP/o4")"
+
+# --- Cấu hình ký số + rollback ---
+PUBKEY="$(./target/debug/sdwan-controller signing-pubkey "$STORE")"
+test "${#PUBKEY}" = 64
+# Khoá riêng ký cấu hình quyền 0600.
+test "$(stat -c %a "$STORE.signing.key")" = 600
+STATE="$TMP/edge-state"
+# Áp cấu hình ký đúng thành công.
+OUT="$($EDGE apply-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$PUBKEY" "$STATE" "$TMP/wg.key")"
+echo "$OUT" | grep -q '^OK applied version '
+V1="$(awk '/^version/{print $2}' "$STATE/current.bundle")"
+# Lấy gói mới để thử các ca từ chối bằng file.
+$EDGE fetch-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/bundle2.txt"
+V2="$(awk '/^version/{print $2}' "$TMP/bundle2.txt")"
+test "$V2" -gt "$V1"
+# Sửa nội dung sau ký bị từ chối, thoát khác 0.
+sed 's/10.77.0.2/10.77.0.99/' "$TMP/bundle2.txt" >"$TMP/bundle-tampered.txt"
+if $EDGE apply-config-file "$TMP/bundle-tampered.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói bị sửa vẫn áp được" >&2; exit 1
+fi
+# Khoá ghim sai bị từ chối.
+WRONGKEY="$(printf 'ab%.0s' $(seq 32))"
+if $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$WRONGKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: khoá ghim sai vẫn áp được" >&2; exit 1
+fi
+# Health-check thất bại: tự rollback về bản trước, thoát khác 0.
+if SDWAN_HEALTH_FAIL=1 $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>"$TMP/health.err"; then
+  echo "FAIL: health-check thất bại vẫn thoát 0" >&2; exit 1
+fi
+grep -q 'rollback' "$TMP/health.err"
+test "$(awk '/^version/{print $2}' "$STATE/current.bundle")" = "$V1"
+# Hạ cấp/phát lại gói cũ bị từ chối (mốc đã lên V2 dù đã rollback).
+if $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: phát lại phiên bản cũ vẫn áp được" >&2; exit 1
+fi
+# Áp gói mới hơn thành công, rồi rollback thủ công khôi phục bản trước.
+OUT="$($EDGE apply-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$PUBKEY" "$STATE" "$TMP/wg.key")"
+V3="$(awk '/^version/{print $2}' "$STATE/current.bundle")"
+test "$V3" -gt "$V2"
+OUT="$($EDGE rollback "$STATE" hub edge-1 "$PUBKEY" "$TMP/wg.key")"
+test "$OUT" = "OK rolled-back version $V1"
+test "$(awk '/^version/{print $2}' "$STATE/current.bundle")" = "$V1"
+# Phiên bản tăng qua khởi động lại controller.
+kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+./target/debug/sdwan-controller 127.0.0.1:51822 "$STORE" >"$TMP/ctrl3.log" 2>&1 &
+CTRL_PID=$!
+sleep 1
+grep -q "config-pubkey $PUBKEY" "$TMP/ctrl3.log"
+$EDGE fetch-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/bundle4.txt"
+V4="$(awk '/^version/{print $2}' "$TMP/bundle4.txt")"
+test "$V4" -gt "$V3"
+
+# Hồi quy QC: mốc hỏng fail-closed, trùng trường, nội dung sau END, sai người nhận.
+cp "$STATE/highest.version" "$TMP/highest.bak"
+echo hong >"$STATE/highest.version"
+if $EDGE apply-config-file "$TMP/bundle4.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: mốc hỏng vẫn áp được" >&2; exit 1
+fi
+cp "$TMP/highest.bak" "$STATE/highest.version"
+{ echo "version 999"; cat "$TMP/bundle4.txt"; } >"$TMP/bundle-dup.txt"
+if $EDGE apply-config-file "$TMP/bundle-dup.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: trùng trường version vẫn áp được" >&2; exit 1
+fi
+{ cat "$TMP/bundle4.txt"; echo "PEER x y z 10.77.0.9 -"; } >"$TMP/bundle-after-end.txt"
+if $EDGE apply-config-file "$TMP/bundle-after-end.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: nội dung sau END vẫn áp được" >&2; exit 1
+fi
+if $EDGE apply-config-file "$TMP/bundle4.txt" branch-a edge-2 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói sai người nhận vẫn áp được" >&2; exit 1
+fi
+
+# Hồi quy crash giữa commit: current cao hơn mốc, gói trung gian bị từ chối.
+cp "$STATE/current.bundle" "$TMP/current.bak"
+cp "$STATE/highest.version" "$TMP/highest2.bak"
+cp "$TMP/bundle4.txt" "$STATE/current.bundle"
+echo 1 >"$STATE/highest.version"
+touch "$STATE/pending.bundle"
+if $EDGE apply-config-file "$TMP/bundle4.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: trạng thái lệch sau crash vẫn hạ cấp được" >&2; exit 1
+fi
+test ! -e "$STATE/pending.bundle"
+cp "$TMP/current.bak" "$STATE/current.bundle"
+cp "$TMP/highest2.bak" "$STATE/highest.version"
 echo "LAB PASS"

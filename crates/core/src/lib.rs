@@ -267,13 +267,30 @@ pub struct EdgeRecord {
     pub cert_fingerprint: Option<String>,
 }
 
-/// Kiểm tra định dạng khoá công khai WireGuard: 44 ký tự base64, kết thúc '='.
+/// Kiểm tra khoá WireGuard: 44 ký tự base64 canonical của 32 byte.
+/// Ký tự thứ 43 chỉ mang 4 bit nên chỉ số alphabet phải là bội của 4; khoá
+/// không canonical bị WireGuard thật từ chối nên chặn ngay từ enroll.
 pub fn valid_wireguard_public_key(key: &str) -> bool {
     key.len() == 44
         && key.ends_with('=')
         && key[..43]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+        && matches!(
+            key.as_bytes()[42],
+            b'A' | b'E'
+                | b'I'
+                | b'M'
+                | b'Q'
+                | b'U'
+                | b'Y'
+                | b'c'
+                | b'g'
+                | b'k'
+                | b'o'
+                | b's'
+                | b'w'
+        )
 }
 
 /// Tên site/edge hợp lệ: chữ thường, số, gạch ngang; không khoảng trắng
@@ -580,7 +597,7 @@ mod tests {
         let peer = EdgeRecord {
             site: "branch".into(),
             edge: "edge-2".into(),
-            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            public_key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into(),
             overlay_ip: "10.77.0.2".into(),
             endpoint: Some("203.0.113.10:51820".into()),
             cert_fingerprint: None,
@@ -590,5 +607,217 @@ mod tests {
         assert!(cfg.contains("AllowedIPs = 10.77.0.2/32"));
         assert!(cfg.contains("Endpoint = 203.0.113.10:51820"));
         assert_eq!(cfg.matches("[Peer]").count(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gói cấu hình ký số: nội dung chuẩn hoá (canonical) + chữ ký Ed25519.
+// Controller ký bằng khoá riêng; edge chỉ giữ khoá công khai đã ghim và
+// từ chối mọi gói sai chữ ký, sai người nhận hoặc hạ cấp phiên bản.
+// ---------------------------------------------------------------------------
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+/// Một gói cấu hình cho đúng một edge: chính sách 3 lớp + danh sách peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedConfig {
+    pub version: u64,
+    pub site: String,
+    pub edge: String,
+    /// Các dòng CLASS/PEER đã chuẩn hoá (thứ tự cố định do nơi phát hành xếp).
+    pub lines: Vec<String>,
+}
+
+impl SignedConfig {
+    /// Nội dung chuẩn hoá để ký/kiểm: mỗi trường một dòng, kết thúc bằng \n.
+    /// Bất kỳ sửa đổi nào sau khi ký đều làm chữ ký không còn khớp.
+    pub fn canonical(&self) -> String {
+        let mut out = String::from("sdwanlite-config-v1\n");
+        out.push_str(&format!("version {}\n", self.version));
+        out.push_str(&format!("site {}\n", self.site));
+        out.push_str(&format!("edge {}\n", self.edge));
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Ký bằng hạt giống khoá riêng 32 byte (chỉ controller giữ).
+    pub fn sign(&self, seed: &[u8; 32]) -> String {
+        let key = SigningKey::from_bytes(seed);
+        let sig = key.sign(self.canonical().as_bytes());
+        hex_encode(&sig.to_bytes())
+    }
+
+    /// Kiểm chữ ký bằng khoá công khai đã ghim (hex 64 ký tự).
+    pub fn verify(&self, public_key_hex: &str, signature_hex: &str) -> bool {
+        let Some(pk) = hex_decode(public_key_hex) else {
+            return false;
+        };
+        let Ok(pk): Result<[u8; 32], _> = pk.try_into() else {
+            return false;
+        };
+        let Some(sig) = hex_decode(signature_hex) else {
+            return false;
+        };
+        let Ok(sig): Result<[u8; 64], _> = sig.try_into() else {
+            return false;
+        };
+        let Ok(key) = VerifyingKey::from_bytes(&pk) else {
+            return false;
+        };
+        key.verify(self.canonical().as_bytes(), &Signature::from_bytes(&sig))
+            .is_ok()
+    }
+
+    /// Phân tích gói nghiêm ngặt: đúng một version/site/edge theo thứ tự,
+    /// tên hợp lệ, phiên bản thập phân chuẩn, dòng CLASS/PEER đúng grammar.
+    pub fn parse(lines: &[String]) -> Option<SignedConfig> {
+        if lines.len() < 3 {
+            return None;
+        }
+        let version_raw = lines[0].strip_prefix("version ")?;
+        if version_raw.is_empty()
+            || !version_raw.bytes().all(|b| b.is_ascii_digit())
+            || (version_raw.len() > 1 && version_raw.starts_with('0'))
+        {
+            return None;
+        }
+        let version: u64 = version_raw.parse().ok()?;
+        let site = lines[1].strip_prefix("site ")?;
+        let edge = lines[2].strip_prefix("edge ")?;
+        if !valid_name(site) || !valid_name(edge) {
+            return None;
+        }
+        let mut body = Vec::new();
+        for line in &lines[3..] {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let ok = match f.as_slice() {
+                ["CLASS", name, ..] => {
+                    valid_name(name) && f.len() >= 3 && f[2..].iter().all(|kv| kv.contains('='))
+                }
+                ["PEER", s, e, key, ip, ep] => {
+                    valid_name(s)
+                        && valid_name(e)
+                        && valid_wireguard_public_key(key)
+                        && ip.parse::<std::net::Ipv4Addr>().is_ok()
+                        && (*ep == "-"
+                            || ep
+                                .rsplit_once(':')
+                                .map(|(h, port)| {
+                                    !h.is_empty()
+                                        && port.parse::<u16>().map(|v| v > 0).unwrap_or(false)
+                                })
+                                .unwrap_or(false))
+                }
+                _ => false,
+            };
+            if !ok {
+                return None;
+            }
+            body.push(line.clone());
+        }
+        Some(SignedConfig {
+            version,
+            site: site.to_string(),
+            edge: edge.to_string(),
+            lines: body,
+        })
+    }
+}
+
+/// Khoá công khai (hex) suy ra từ hạt giống khoá riêng.
+pub fn signing_public_key_hex(seed: &[u8; 32]) -> String {
+    hex_encode(SigningKey::from_bytes(seed).verifying_key().as_bytes())
+}
+
+/// Chống hạ cấp: chỉ áp phiên bản lớn hơn mọi phiên bản từng áp.
+/// Rollback cục bộ không hạ mốc này, nên gói cũ phát lại vẫn bị từ chối.
+pub fn accepts_version(candidate: u64, highest_applied: u64) -> bool {
+    candidate > highest_applied
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod signed_config_tests {
+    use super::*;
+
+    fn sample() -> SignedConfig {
+        SignedConfig {
+            version: 7,
+            site: "hub".to_string(),
+            edge: "edge-1".to_string(),
+            lines: vec![
+                "CLASS realtime max_latency_ms=150 max_jitter_ms=30".to_string(),
+                "PEER branch-a edge-2 AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= 10.77.0.2 -"
+                    .to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn sign_then_verify_roundtrip() {
+        let seed = [3u8; 32];
+        let cfg = sample();
+        let sig = cfg.sign(&seed);
+        assert!(cfg.verify(&signing_public_key_hex(&seed), &sig));
+    }
+
+    #[test]
+    fn tampered_content_is_rejected() {
+        let seed = [3u8; 32];
+        let sig = sample().sign(&seed);
+        let mut forged = sample();
+        forged.lines[1] =
+            "PEER branch-a edge-2 AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM= 10.77.0.2 -"
+                .to_string();
+        assert!(!forged.verify(&signing_public_key_hex(&seed), &sig));
+        let mut downgraded = sample();
+        downgraded.version = 1;
+        assert!(!downgraded.verify(&signing_public_key_hex(&seed), &sig));
+    }
+
+    #[test]
+    fn wrong_pinned_key_is_rejected() {
+        let sig = sample().sign(&[3u8; 32]);
+        assert!(!sample().verify(&signing_public_key_hex(&[9u8; 32]), &sig));
+        assert!(!sample().verify("zz", &sig));
+        assert!(!sample().verify(&signing_public_key_hex(&[3u8; 32]), "00"));
+    }
+
+    #[test]
+    fn canonical_is_deterministic_and_parse_roundtrips() {
+        let cfg = sample();
+        assert_eq!(cfg.canonical(), cfg.clone().canonical());
+        let lines: Vec<String> = cfg
+            .canonical()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(SignedConfig::parse(&lines), Some(cfg));
+        assert!(SignedConfig::parse(&["version x".to_string()]).is_none());
+    }
+
+    #[test]
+    fn downgrade_and_replay_are_rejected() {
+        assert!(accepts_version(8, 7));
+        assert!(!accepts_version(7, 7));
+        assert!(!accepts_version(6, 7));
+        assert!(accepts_version(1, 0));
     }
 }

@@ -8,6 +8,9 @@
 //!   lưu dạng băm SHA-256 và bị tiêu huỷ ngay sau lần dùng đúng đầu tiên.
 //! - `PEERS <site> <edge>` (edge đã đăng ký) -> các dòng PEER, kết thúc `END`
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
+//! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
+//!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
+//! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
 //! - `PING` -> `PONG`
 //!
 //! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
@@ -21,7 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use sdwan_core::{valid_name, valid_wireguard_public_key, EdgeRecord, OverlayAllocator};
+use sdwan_core::{
+    hex_decode, hex_encode, signing_public_key_hex, valid_name, valid_wireguard_public_key,
+    EdgeRecord, OverlayAllocator, SignedConfig,
+};
 
 struct PendingCode {
     site: String,
@@ -34,6 +40,7 @@ struct Registry {
     edges: BTreeMap<(String, String), EdgeRecord>,
     codes: Vec<PendingCode>,
     allocator: OverlayAllocator,
+    config_version: u64,
     store_path: String,
 }
 
@@ -67,6 +74,7 @@ impl Registry {
             edges: BTreeMap::new(),
             codes: Vec::new(),
             allocator: OverlayAllocator::default(),
+            config_version: 0,
             store_path: store_path.to_string(),
         };
         // Một file duy nhất: dòng edge, rồi "#codes", rồi dòng mã.
@@ -78,6 +86,7 @@ impl Registry {
             Err(e) => panic!("không đọc được sổ đăng ký {store_path}: {e}"),
         };
         let mut in_codes = false;
+        let mut in_version = false;
         let mut seen_ips = std::collections::BTreeSet::new();
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;
@@ -86,6 +95,18 @@ impl Registry {
             }
             if line == "#codes" {
                 in_codes = true;
+                in_version = false;
+                continue;
+            }
+            if line == "#config-version" {
+                in_version = true;
+                in_codes = false;
+                continue;
+            }
+            if in_version {
+                reg.config_version = line.parse::<u64>().unwrap_or_else(|_| {
+                    panic!("sổ đăng ký hỏng dòng {lineno}: phiên bản cấu hình không phải số")
+                });
                 continue;
             }
             let f: Vec<&str> = line.split('\t').collect();
@@ -164,9 +185,17 @@ impl Registry {
                 c.site, c.edge, c.code_hash_hex, c.expires_unix
             ));
         }
-        let tmp = format!("{}.tmp", self.store_path);
+        text.push_str(&format!("#config-version\n{}\n", self.config_version));
+        let tmp = format!("{}.tmp{}", self.store_path, std::process::id());
         {
-            let mut file = std::fs::File::create(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }
@@ -255,12 +284,14 @@ fn reload_locked(reg: &mut Registry) {
     reg.edges = fresh.edges;
     reg.codes = fresh.codes;
     reg.allocator = fresh.allocator;
+    reg.config_version = fresh.config_version;
 }
 
 fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
     use fs2::FileExt;
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(format!("{store}.lock"))?;
     file.lock_exclusive()?;
@@ -291,6 +322,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Resul
 fn handle(
     stream: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     registry: Arc<Mutex<Registry>>,
+    signing_seed: Arc<[u8; 32]>,
 ) {
     let mut reader = BufReader::new(stream);
     loop {
@@ -363,6 +395,9 @@ fn handle(
                     }
                 }
             }
+            ["CONFIG", site, edge] => {
+                config_reply(&registry, site, edge, &peer_fingerprint, &signing_seed)
+            }
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
                 "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02\n",
@@ -377,6 +412,131 @@ fn handle(
         }
         let _ = reader.get_mut().flush();
     }
+}
+
+/// Khoá ký cấu hình: hạt giống 32 byte ở `<store>.signing.key`, tạo với
+/// quyền 0600 ngay từ đầu (create_new + mode), không cửa sổ umask.
+/// File có sẵn nhưng sai độ dài/hỏng: dừng ồn ào, không tự sinh khoá mới
+/// lặng lẽ (edge đang ghim khoá cũ sẽ từ chối mọi gói).
+fn load_or_create_signing_seed(store: &str) -> [u8; 32] {
+    let path = format!("{store}.signing.key");
+    // Khoá riêng cho việc tạo khoá: hai tiến trình khởi động cùng lúc
+    // không giẫm nhau; bên thua đọc khoá bên thắng đã tạo.
+    let _key_lock = {
+        use fs2::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{store}.signing.lock"))
+            .expect("open signing lock");
+        f.lock_exclusive().expect("lock signing key creation");
+        f
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // File có sẵn quyền rộng hơn 0600: siết lại ngay khi nạp.
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let raw =
+                hex_decode(text.trim()).unwrap_or_else(|| panic!("khoá ký cấu hình hỏng: {path}"));
+            raw.try_into()
+                .unwrap_or_else(|_| panic!("khoá ký cấu hình sai độ dài: {path}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut seed = [0u8; 32];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut seed))
+                .expect("read /dev/urandom for signing seed");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&path).expect("create signing key file");
+            file.write_all(format!("{}\n", hex_encode(&seed)).as_bytes())
+                .expect("write signing seed");
+            file.sync_all().expect("sync signing seed");
+            drop(file);
+            let parent = std::path::Path::new(&path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .expect("sync signing key directory");
+            seed
+        }
+        Err(e) => panic!("không đọc được khoá ký cấu hình {path}: {e}"),
+    }
+}
+
+fn config_reply(
+    registry: &Arc<Mutex<Registry>>,
+    site: &str,
+    edge: &str,
+    peer_fingerprint: &Option<String>,
+    signing_seed: &[u8; 32],
+) -> String {
+    let mut reg = registry.lock().unwrap();
+    let _lock = match store_lock(&reg.store_path.clone()) {
+        Ok(lock) => lock,
+        Err(_) => return "ERR storage\n".to_string(),
+    };
+    reload_locked(&mut reg);
+    let known = reg
+        .edges
+        .get(&(site.to_string(), edge.to_string()))
+        .map(|rec| rec.cert_fingerprint.is_some() && &rec.cert_fingerprint == peer_fingerprint)
+        .unwrap_or(false);
+    if !known {
+        return "ERR not-authenticated\n".to_string();
+    }
+    // Phiên bản tăng đơn điệu và ghi bền TRƯỚC khi phát gói: khởi động lại
+    // không bao giờ phát lại phiên bản cũ.
+    let Some(next_version) = reg.config_version.checked_add(1) else {
+        return "ERR version-exhausted\n".to_string();
+    };
+    reg.config_version = next_version;
+    if reg.save().is_err() {
+        reload_locked(&mut reg);
+        return "ERR storage\n".to_string();
+    }
+    let mut lines = vec![
+        "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01".to_string(),
+        "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02".to_string(),
+        "CLASS bulk max_latency_ms=500 max_jitter_ms=100 max_loss=0.05".to_string(),
+    ];
+    for rec in reg.edges.values() {
+        lines.push(format!(
+            "PEER {} {} {} {} {}",
+            rec.site,
+            rec.edge,
+            rec.public_key,
+            rec.overlay_ip,
+            rec.endpoint.as_deref().unwrap_or("-")
+        ));
+    }
+    let cfg = SignedConfig {
+        version: reg.config_version,
+        site: site.to_string(),
+        edge: edge.to_string(),
+        lines,
+    };
+    let signature = cfg.sign(signing_seed);
+    let mut out = String::new();
+    for line in cfg.canonical().lines().skip(1) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!("SIGNATURE {signature}\nEND\n"));
+    out
 }
 
 fn enroll_reply(
@@ -568,6 +728,17 @@ fn main() {
         issue_code(store, site, edge);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("signing-pubkey") {
+        let Some(store) = args.get(2) else {
+            eprintln!("dùng: signing-pubkey <store>");
+            std::process::exit(2);
+        };
+        println!(
+            "{}",
+            signing_public_key_hex(&load_or_create_signing_seed(store))
+        );
+        return;
+    }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
     let store = args
         .get(2)
@@ -575,6 +746,8 @@ fn main() {
         .unwrap_or("controller-registry.tsv");
     let (cert_der, key_der) = load_or_create_cert(store);
     println!("cert-sha256 {}", sha256_hex(&cert_der));
+    let signing_seed = Arc::new(load_or_create_signing_seed(store));
+    println!("config-pubkey {}", signing_public_key_hex(&signing_seed));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -606,10 +779,11 @@ fn main() {
                 active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let active_done = Arc::clone(&active);
                 let reg = Arc::clone(&registry);
+                let seed = Arc::clone(&signing_seed);
                 let cfg = Arc::clone(&config);
                 std::thread::spawn(move || {
                     if let Ok(conn) = rustls::ServerConnection::new(cfg) {
-                        handle(rustls::StreamOwned::new(conn, tcp), reg);
+                        handle(rustls::StreamOwned::new(conn, tcp), reg, seed);
                     }
                     active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
