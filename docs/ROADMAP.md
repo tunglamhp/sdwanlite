@@ -18,7 +18,7 @@
 - [x] TLS kênh điều khiển (rustls, ghim vân tay chứng chỉ controller),
       mã đăng ký một lần gắn site/edge, hết hạn 24h, lưu dạng băm.
 - [x] Xác thực hai chiều bằng vân tay chứng chỉ edge (mTLS lab, giả mạo bị chặn).
-- [ ] Cấu hình ký số + rollback.
+- [x] Cấu hình ký số + rollback (lab: ký Ed25519, chống hạ cấp, health-check tự rollback, verify test + lab-test).
 - [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật

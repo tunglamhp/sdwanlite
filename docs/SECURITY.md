@@ -13,3 +13,10 @@
   Critical/High chưa vá thì BLOCK phát hành.
 - Riêng tư: telemetry chỉ gồm số đo mạng cần thiết; nhận diện ứng dụng sâu
   phải khai báo rõ dữ liệu thu thập và cho phép tắt.
+
+- Cấu hình ký số (lab đã chứng minh): controller giữ khoá ký riêng quyền
+  0600, edge ghim khoá công khai; gói cấu hình sai chữ ký/sai người nhận/
+  hạ cấp phiên bản bị từ chối; áp nguyên tử, health-check thất bại tự
+  rollback, mốc phiên bản cao nhất không hạ kể cả khi rollback thủ công.
+  Chưa chứng minh: áp overlay thật lên interface, health-check lưu lượng
+  thật, xoay khoá ký.
