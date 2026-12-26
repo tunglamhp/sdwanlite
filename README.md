@@ -1,4 +1,4 @@
-# sdwanlite
+# SDWANLITE
 
 SDWANLITE là sản phẩm SD-WAN cho doanh nghiệp nhiều chi nhánh: kết nối các
 site qua overlay mã hoá, đo chất lượng từng đường truyền liên tục và tự
