@@ -883,7 +883,7 @@ impl TrustStatus {
 
 /// Sổ neo tin cậy bền của edge: danh sách khoá công khai ký cấu hình kèm
 /// trạng thái, lưu dạng TSV `pubkey_hex \t trạng_thái`. Phân tích nghiêm
-/// ngặt, fail-closed: dòng hỏng/trùng/không còn khoá active nào = lỗi.
+/// ngặt, fail-closed: dòng hỏng/trùng/không đúng một khoá active = lỗi.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustAnchor {
     pub entries: Vec<(String, TrustStatus)>,
@@ -917,7 +917,14 @@ impl TrustAnchor {
             }
             entries.push((key.to_string(), TrustStatus::parse(status)?));
         }
-        if entries.is_empty() || !entries.iter().any(|(_, s)| *s == TrustStatus::Active) {
+        // Đúng một khoá active: 0 active là mất đường nhận cấu hình, từ 2
+        // active trở lên là sổ đã bị sửa/hỏng — cả hai đều fail-closed.
+        if entries
+            .iter()
+            .filter(|(_, s)| *s == TrustStatus::Active)
+            .count()
+            != 1
+        {
             return None;
         }
         Some(TrustAnchor { entries })
@@ -1206,6 +1213,10 @@ mod signed_config_tests {
         assert!(
             TrustAnchor::parse(&format!("{new}\tactive\n{new}\tactive\n")).is_none(),
             "trùng khoá"
+        );
+        assert!(
+            TrustAnchor::parse(&format!("{old}\tactive\n{new}\tactive\n")).is_none(),
+            "hai khoá active phải fail-closed"
         );
     }
 

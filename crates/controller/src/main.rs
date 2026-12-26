@@ -209,6 +209,7 @@ impl Registry {
             Done,
         }
         let mut section = Section::Edges;
+        let mut seen_any_line = false;
         let mut seen_ips = std::collections::BTreeSet::new();
         let mut seen_keys = std::collections::BTreeSet::new();
         let mut seen_fingerprints = std::collections::BTreeSet::new();
@@ -230,6 +231,7 @@ impl Registry {
             if line.is_empty() {
                 continue;
             }
+            seen_any_line = true;
             if line.len() > 1024 || line.contains('\r') {
                 return Err(bad("dòng quá dài hoặc chứa CR"));
             }
@@ -341,6 +343,13 @@ impl Registry {
                     }
                 }
             }
+        }
+        // Sổ cụt fail-closed: file rỗng (khởi tạo lần đầu) hợp lệ, nhưng
+        // đã có nội dung thì bắt buộc đủ #codes + #config-version + số
+        // phiên bản. Thiếu mục nghĩa là ghi dở/hỏng — nạp tiếp sẽ quên
+        // mã chờ hoặc hạ mốc phiên bản cấu hình.
+        if seen_any_line && section != Section::Done {
+            return Err("sổ cụt: thiếu mục #codes/#config-version hoặc số phiên bản".to_string());
         }
         Ok(reg)
     }
@@ -713,12 +722,54 @@ fn load_or_create_signing_seed(store: &str) -> SigningSeed {
     seed
 }
 
+/// Audit fail-closed cho thao tác nhạy cảm qua file máy chủ: kiểm tra
+/// ghi được TRƯỚC khi thay đổi trạng thái; không ghi được thì từ chối
+/// thao tác, không làm xong rồi mất dấu vết.
+fn require_audit_writable(store: &str, operation: &str) {
+    if let Err(e) = auth::audit_writable(store) {
+        eprintln!("ERR không ghi được audit log ({e}); từ chối {operation} (fail-closed)");
+        std::process::exit(1);
+    }
+}
+
+/// Ghi audit sau thao tác nhạy cảm; lỗi ghi là thoát khác 0 và không in
+/// tuyên bố thành công (trạng thái có thể đã đổi — vận hành viên phải
+/// kiểm tra lại, không được coi là chưa làm).
+fn audit_checked_or_exit(store: &str, event: &str, target: &str) {
+    if let Err(e) = auth::append_audit_checked(store, event, "server-file", target, "ok") {
+        eprintln!(
+            "ERR thao tác đã áp nhưng không ghi được audit log ({e}); kiểm tra trạng thái trước khi chạy lại"
+        );
+        std::process::exit(1);
+    }
+}
+
+/// Xoá hẳn file khoá dự phòng `.prev`: ghi đè số 0 rồi xoá + sync thư
+/// mục (không tuyên bố xoá an toàn tuyệt đối trên mọi loại đĩa). Trả
+/// lỗi thật để người gọi fail-closed; kể cả khi ghi đè lỗi vẫn cố xoá
+/// tên file để khoá cũ không còn đường rollback.
+fn purge_prev_file(prev_path: &str) -> std::io::Result<()> {
+    if !std::path::Path::new(prev_path).exists() {
+        return Ok(());
+    }
+    let len = std::fs::metadata(prev_path).map(|m| m.len()).unwrap_or(65);
+    let overwrite = write_atomic_secret(prev_path, &vec![b'0'; len as usize]);
+    let remove = std::fs::remove_file(prev_path);
+    let sync = sync_parent_dir(prev_path);
+    overwrite.and(remove).and(sync)
+}
+
 /// Xoay/thu hồi khoá ký cấu hình (lab, cần khởi động lại controller để
 /// dùng khoá mới vì tiến trình đang chạy giữ khoá cũ trong bộ nhớ):
 /// - rotate: giữ khoá cũ ở `<store>.signing.key.prev` (0600) để rollback
 ///   được cho tới khi mọi edge đã nhận khoá mới rồi purge.
 /// - revoke (nghi lộ khoá cũ): KHÔNG giữ khoá cũ, tuyên bố ghi kind
-///   revoke-old để edge thu hồi hẳn khoá cũ kể cả cho rollback.
+///   revoke-old để edge thu hồi hẳn khoá cũ kể cả cho rollback. Nếu còn
+///   `.prev` từ lần rotate trước, revoke PURGE luôn `.prev` trong cùng
+///   giao dịch (chọn purge tự động thay vì từ chối chờ purge thủ công:
+///   khi khoá đang nghi lộ, chặn revoke kéo dài cửa sổ khoá lộ còn
+///   active; purge xong rollback-signing-key không còn đường hồi sinh
+///   khoá trước đó). Purge lỗi thì abort trước khi cài khoá mới.
 ///   Cả hai đều phát tuyên bố xoay khoá do khoá CŨ ký ở
 ///   `<store>.signing-rotation.txt` để chuyển cho edge qua kênh tin cậy;
 ///   edge chỉ nhận khoá mới khi tuyên bố này khớp khoá đang active.
@@ -736,6 +787,14 @@ fn rotate_signing_key(store: &str, revoke_old: bool) {
         );
         std::process::exit(1);
     }
+    require_audit_writable(
+        store,
+        if revoke_old {
+            "thu hồi khoá ký"
+        } else {
+            "xoay khoá ký"
+        },
+    );
     let old_seed = read_signing_seed_file(&path);
     let old_pub = signing_public_key_hex(&old_seed.0);
     let new_seed = random_seed();
@@ -746,6 +805,18 @@ fn rotate_signing_key(store: &str, revoke_old: bool) {
     let rotation_text = format!(
         "sdwanlite-signing-rotation-v1\nold {old_pub}\nnew {new_pub}\nkind {kind}\nSIGNATURE {signature}\n"
     );
+    // Revoke khi còn .prev: purge .prev TRƯỚC khi cài khoá mới, dưới
+    // cùng signing_lock. Purge lỗi = abort, khoá hiện tại chưa đổi;
+    // chạy lại revoke sau khi xử lý lỗi đĩa. Sau bước này không còn
+    // đường rollback về khoá trước lần rotate.
+    if revoke_old {
+        if let Err(e) = purge_prev_file(&prev_path) {
+            eprintln!(
+                "ERR không xoá được khoá dự phòng (.prev) khi thu hồi: {e}; chưa cài khoá mới, xử lý lỗi rồi chạy lại revoke-signing-key"
+            );
+            std::process::exit(1);
+        }
+    }
     // Ghi tuyên bố trước, rồi mới thay khoá: crash giữa chừng vẫn còn
     // đường chuyển khoá mới cho edge hoặc quay lại khoá cũ.
     write_atomic_secret(
@@ -763,16 +834,14 @@ fn rotate_signing_key(store: &str, revoke_old: bool) {
     }
     write_atomic_secret(&path, format!("{}\n", hex_encode(&new_seed.0)).as_bytes())
         .expect("install new signing key");
-    auth::append_audit(
+    audit_checked_or_exit(
         store,
         if revoke_old {
             "signing_key_revoke"
         } else {
             "signing_key_rotate"
         },
-        "server-file",
         "-",
-        "ok",
     );
     println!("old-pubkey {old_pub}");
     println!("new-pubkey {new_pub}");
@@ -782,7 +851,7 @@ fn rotate_signing_key(store: &str, revoke_old: bool) {
     );
     if revoke_old {
         println!(
-            "Khoa cu da bi thu hoi va khong giu ban du phong; edge se tu choi moi goi ky bang khoa cu."
+            "Khoa cu da bi thu hoi, ban du phong .prev (neu co) da bi xoa; rollback khoa ky khong con duong hoi sinh khoa truoc. Edge se tu choi moi goi ky bang khoa cu."
         );
     } else {
         println!(
@@ -801,6 +870,7 @@ fn rollback_signing_key(store: &str) {
         eprintln!("ERR không có khoá dự phòng để rollback");
         std::process::exit(1);
     }
+    require_audit_writable(store, "rollback khoá ký");
     let current = read_signing_seed_file(&path);
     let previous = read_signing_seed_file(&prev_path);
     write_atomic_secret(&path, format!("{}\n", hex_encode(&previous.0)).as_bytes())
@@ -810,7 +880,7 @@ fn rollback_signing_key(store: &str) {
         format!("{}\n", hex_encode(&current.0)).as_bytes(),
     )
     .expect("archive rolled-back signing key");
-    auth::append_audit(store, "signing_key_rollback", "server-file", "-", "ok");
+    audit_checked_or_exit(store, "signing_key_rollback", "-");
     println!("config-pubkey {}", signing_public_key_hex(&previous.0));
     println!("Da rollback khoa ky; khoi dong lai controller de dung khoa nay.");
 }
@@ -824,11 +894,12 @@ fn purge_previous_signing_key(store: &str) {
         eprintln!("ERR không có khoá dự phòng để xoá");
         std::process::exit(1);
     }
-    let len = std::fs::metadata(&prev_path).map(|m| m.len()).unwrap_or(65);
-    let _ = write_atomic_secret(&prev_path, &vec![b'0'; len as usize]);
-    std::fs::remove_file(&prev_path).expect("remove previous signing key");
-    let _ = sync_parent_dir(&prev_path);
-    auth::append_audit(store, "signing_key_purge_prev", "server-file", "-", "ok");
+    require_audit_writable(store, "xoá khoá dự phòng");
+    if let Err(e) = purge_prev_file(&prev_path) {
+        eprintln!("ERR không xoá được khoá dự phòng: {e}");
+        std::process::exit(1);
+    }
+    audit_checked_or_exit(store, "signing_key_purge_prev", "-");
     println!("Da xoa khoa ky du phong.");
 }
 
@@ -859,6 +930,7 @@ fn recover_admin(store: &str, username: &str) {
         eprintln!("ERR {e}");
         std::process::exit(1);
     });
+    require_audit_writable(store, "khôi phục admin");
     match accounts
         .iter_mut()
         .find(|a| a.username.eq_ignore_ascii_case(username))
@@ -875,7 +947,7 @@ fn recover_admin(store: &str, username: &str) {
         }),
     }
     auth::save_accounts(store, &accounts).expect("save recovered admin");
-    auth::append_audit(store, "admin_recovery", "server-file", username, "ok");
+    audit_checked_or_exit(store, "admin_recovery", username);
     println!("OK admin {username} da duoc khoi phuc qua truy cap file may chu.");
     println!(
         "Khoi dong lai console de huy moi phien dang nhap cu, roi dang nhap bang mat khau moi."
@@ -3104,6 +3176,29 @@ mod tests {
             "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t{fp}\nbranch\tedge-2\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.2\t-\t-\n#codes\n#config-version\n1\n"
         );
         assert!(Registry::parse(&dup, "x.tsv").is_err(), "trùng khoá");
+        // File rỗng khởi tạo hợp lệ; sổ cụt thiếu mục thì fail-closed.
+        assert!(Registry::parse("", "x.tsv").is_ok(), "file rỗng khởi tạo");
+        assert!(Registry::parse("\n\n", "x.tsv").is_ok(), "chỉ dòng trống");
+        for (why, truncated) in [
+            (
+                "chi co edge",
+                good.split("#codes").next().unwrap().to_string(),
+            ),
+            (
+                "thieu config-version",
+                good.split("#config-version").next().unwrap().to_string(),
+            ),
+            (
+                "thieu so phien ban",
+                "#codes\n#config-version\n".to_string(),
+            ),
+            ("chi co codes", "#codes\n".to_string()),
+        ] {
+            assert!(
+                Registry::parse(&truncated, "x.tsv").is_err(),
+                "sổ cụt phải từ chối: {why}"
+            );
+        }
     }
 
     #[test]

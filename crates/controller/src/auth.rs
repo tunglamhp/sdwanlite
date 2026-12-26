@@ -339,11 +339,49 @@ fn sanitize_audit_field(text: &str) -> String {
     }
 }
 
-/// Ghi một dòng audit: `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
+fn open_audit_append(store: &str) -> std::io::Result<std::fs::File> {
+    let path = audit_path(store);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "audit log không phải file thường",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Kiểm tra trước khi thao tác nhạy cảm: audit log phải mở ghi nối được.
+/// Thao tác fail-closed (xoay/thu hồi khoá ký, khôi phục admin) gọi hàm
+/// này TRƯỚC khi thay đổi trạng thái, nên audit không ghi được thì thao
+/// tác bị từ chối thay vì làm xong rồi mới phát hiện mất dấu vết.
+pub fn audit_writable(store: &str) -> std::io::Result<()> {
+    open_audit_append(store).map(|_| ())
+}
+
+/// Ghi một dòng audit và báo lỗi thật cho người gọi (fail-closed):
+/// `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
 /// Chỉ nhận tên đăng nhập/sự kiện/kết quả — không có tham số nào cho mật
 /// khẩu hay token, nên không thể ghi nhầm secret vào đây.
-pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
-    let path = audit_path(store);
+pub fn append_audit_checked(
+    store: &str,
+    event: &str,
+    actor: &str,
+    target: &str,
+    result: &str,
+) -> std::io::Result<()> {
     let line = format!(
         "{}\t{}\t{}\t{}\t{}\n",
         now_unix(),
@@ -352,25 +390,17 @@ pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result:
         sanitize_audit_field(target),
         sanitize_audit_field(result)
     );
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(&path) {
-        Ok(mut file) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            if file.write_all(line.as_bytes()).is_ok() {
-                let _ = file.sync_all();
-            }
-        }
-        Err(e) => eprintln!("không ghi được audit log: {e}"),
+    let mut file = open_audit_append(store)?;
+    file.write_all(line.as_bytes())?;
+    file.sync_all()
+}
+
+/// Bản best-effort cho sự kiện thường (đăng nhập/đăng xuất): lỗi ghi audit
+/// được in ra nhưng không chặn luồng. Thao tác nhạy cảm phải dùng
+/// `audit_writable` + `append_audit_checked`.
+pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
+    if let Err(e) = append_audit_checked(store, event, actor, target, result) {
+        eprintln!("không ghi được audit log: {e}");
     }
 }
 
@@ -984,5 +1014,22 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn audit_checked_fails_closed_when_log_unwritable() {
+        let store = temp_store("audit-checked");
+        // Audit path là thư mục: preflight và ghi đều phải báo lỗi thật,
+        // không nuốt lỗi như bản best-effort.
+        std::fs::create_dir_all(audit_path(&store)).unwrap();
+        assert!(audit_writable(&store).is_err());
+        assert!(
+            append_audit_checked(&store, "signing_key_revoke", "server-file", "-", "ok").is_err()
+        );
+        std::fs::remove_dir_all(audit_path(&store)).unwrap();
+        assert!(audit_writable(&store).is_ok());
+        assert!(
+            append_audit_checked(&store, "signing_key_revoke", "server-file", "-", "ok").is_ok()
+        );
     }
 }

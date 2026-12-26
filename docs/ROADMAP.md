@@ -78,7 +78,7 @@ bằng chứng đo được mới sang phase sau.
   property/fuzz test đầu vào parse (sổ, gói cấu hình, HTTP, JSON);
   pentest lab nội bộ theo Rules of Engagement docs/PENTEST-LAB.md +
   scripts/pentest-lab.sh. Dung lượng release+strip edge
-  1.458.528 → 1.500.512 B, controller 1.553.768 → 1.600.344 B, vẫn
+  1.458.528 → 1.500.512 B, controller 1.553.768 → 1.601.920 B, vẫn
   trong ngân sách 1.560.000/1.665.000 B. Pilot mạng thật vẫn BLOCK:
   cần pentest độc lập, pháp lý dữ liệu, interface thật, duyệt riêng.
 - Phase 3 — Dễ dùng: console tiếng đời thường, trạng thái chi nhánh rõ
