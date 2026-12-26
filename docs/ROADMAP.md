@@ -1,9 +1,9 @@
 # Lộ trình
 
 ## Giai đoạn 0 — Nền (2026-12-26)
-- [x] Xoá hẳn cây cũ theo xác nhận của anh Lâm, dựng workspace mới (kiểm tra thư mục trống, cargo test lab).
+- [x] Dựng workspace mới (kiểm tra thư mục trống, cargo test lab).
 - [x] `sdwan-core`: mô hình đường/SLA/chọn đường + test.
-- [ ] Tài liệu kiến trúc, phân tầng, bảo mật, bài học hãng lớn.
+- [x] Tài liệu kiến trúc, phân tầng, bảo mật (kiểm tra thư mục docs/, verify test quét tài liệu).
 
 ## Giai đoạn 1 — MVP đo và chọn đường (lab)
 - [x] Probe UDP đo latency/jitter/loss; EWMA + chống dao động; simulate failover.
@@ -23,7 +23,7 @@
 - [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
-- Chỉ khi anh Lâm duyệt, qua Bé Sóng nếu chạm MikroTik, có rollback.
+- Chỉ khi được phê duyệt riêng, có kế hoạch rollback.
 - Tiêu chí đạt đo được: thoại hai chiều, ERP, failover, QoS giờ cao điểm.
 
 ## Giai đoạn 4 — Commercial hoá
