@@ -16,6 +16,21 @@
 - Riêng tư: telemetry chỉ gồm số đo mạng cần thiết; nhận diện ứng dụng sâu
   phải khai báo rõ dữ liệu thu thập và cho phép tắt.
 
+- Console lab (bề mặt mới, chỉ đọc): HTTP tối giản tự viết bằng thư viện
+  chuẩn, chỉ nhận GET các đường cố định (`/`, `/api/status`, logo/favicon),
+  trần kích thước phần đầu request 8 KiB, tối đa 32 dòng header (quá thì
+  trả 431), deadline tổng 5 giây cho toàn bộ việc đọc phần đầu request
+  (không phải mỗi lần đọc một timeout riêng, chống slowloris; quá hạn trả
+  408), giới hạn kết nối đồng thời. Khi nghe trên loopback, header `Host`
+  phải thuộc loopback (`127.0.0.1`, `localhost` hoặc `[::1]`, có hoặc không
+  kèm cổng); `Host` lạ hoặc thiếu trả 403, chống DNS rebinding vào console
+  localhost. Mọi phản hồi, kể cả lỗi 403/408/431/500, đều mang đủ header
+  CSP/nosniff/no-store. `/api/status` chỉ xuất site/edge/địa
+  chỉ overlay và phiên bản cấu hình — không khoá công khai, vân tay chứng
+  chỉ, endpoint hay mã đăng ký (kể cả dạng băm), có test chống lộ. Chưa có
+  đăng nhập/phân quyền: mặc định nghe 127.0.0.1:51823, nghe ngoài localhost
+  thì in cảnh báo; chỉ dùng lab/localhost, không mở ra mạng thật. Đăng
+  nhập/phân quyền + audit là điều kiện trước pilot, BLOCK pilot giữ nguyên.
 - Cấu hình ký số (lab đã chứng minh): controller giữ khoá ký riêng quyền
   0600, edge ghim khoá công khai; gói cấu hình sai chữ ký/sai người nhận/
   hạ cấp phiên bản bị từ chối; áp nguyên tử, health-check thất bại tự

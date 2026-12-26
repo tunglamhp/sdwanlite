@@ -27,7 +27,9 @@ Ngày chốt nền: 2026-12-26.
    - Telemetry, cảnh báo, lịch sử chất lượng đường, báo cáo SLA.
 
 3. **Console** (web)
-   - Trạng thái site/đường/ứng dụng bằng tiếng đời thường trước, kỹ thuật sau.
+   - Mục tiêu: trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời thường
+     trước, kỹ thuật sau. Hiện tại (lab): chi nhánh/thiết bị thật;
+     đường/ứng dụng là DEMO xem trước.
    - Desktop + điện thoại, sáng/tối, cổng thiết kế tổng hợp v2.
 
 ## Nguyên tắc

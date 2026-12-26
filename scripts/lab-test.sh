@@ -137,4 +137,61 @@ fi
 test ! -e "$STATE/pending.bundle"
 cp "$TMP/current.bak" "$STATE/current.bundle"
 cp "$TMP/highest2.bak" "$STATE/highest.version"
+
+# --- Console lab chỉ đọc ---
+./target/debug/sdwan-controller console "$STORE" 127.0.0.1:51823 >"$TMP/console.log" 2>&1 &
+CONSOLE_PID=$!
+# Dọn console kể cả khi kiểm tra phía dưới thất bại, tránh giữ cổng 51823.
+trap 'kill $CONSOLE_PID 2>/dev/null || true' EXIT
+sleep 1
+python3 - <<'PYEOF'
+import urllib.request, urllib.error, json, sys
+def get(path):
+    with urllib.request.urlopen("http://127.0.0.1:51823" + path, timeout=5) as r:
+        return r.status, r.read().decode("utf-8")
+status, html = get("/")
+assert status == 200 and "DEMO" in html and "Chưa có đăng nhập" in html, "console HTML thiếu nhãn/cảnh báo"
+status, body = get("/api/status")
+data = json.loads(body)
+sites = {e["site"] for e in data["edges"]}
+assert {"hub", "branch-a"} <= sites, f"api/status thiếu site đã đăng ký: {sites}"
+assert "AAAAAAAA" not in body, "api/status lộ khoá công khai"
+# Chỉ đọc: POST phải bị từ chối 405.
+req = urllib.request.Request("http://127.0.0.1:51823/api/status", data=b"x", method="POST")
+try:
+    urllib.request.urlopen(req, timeout=5)
+    sys.exit("FAIL: console nhận POST")
+except urllib.error.HTTPError as e:
+    assert e.code == 405, f"POST trả {e.code}, chờ 405"
+# Đường lạ 404.
+try:
+    get("/khong-co")
+    sys.exit("FAIL: console trả 200 cho đường lạ")
+except urllib.error.HTTPError as e:
+    assert e.code == 404, f"đường lạ trả {e.code}, chờ 404"
+# Host lạ khi nghe loopback phải bị 403 (chống DNS rebinding), Host
+# loopback qua được; quá 32 dòng header phải bị 431, không xử lý tiếp.
+import socket
+def raw(req):
+    with socket.create_connection(("127.0.0.1", 51823), timeout=5) as sk:
+        sk.sendall(req.encode())
+        chunks = []
+        while True:
+            chunk = sk.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")
+resp = raw("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+assert " 403 " in resp.splitlines()[0], f"Host lạ không bị 403: {resp.splitlines()[0]}"
+assert "Content-Security-Policy:" in resp and "X-Content-Type-Options: nosniff" in resp, "403 thiếu header bảo mật"
+resp = raw("GET / HTTP/1.1\r\nHost: localhost:51823\r\n\r\n")
+assert " 200 " in resp.splitlines()[0], f"Host loopback bị chặn oan: {resp.splitlines()[0]}"
+many = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n" + "".join(
+    f"X-Test-{i}: 1\r\n" for i in range(32)) + "\r\n"
+resp = raw(many)
+assert " 431 " in resp.splitlines()[0], f"33 header không bị 431: {resp.splitlines()[0]}"
+print("console lab ok")
+PYEOF
+kill $CONSOLE_PID; wait $CONSOLE_PID 2>/dev/null || true
 echo "LAB PASS"

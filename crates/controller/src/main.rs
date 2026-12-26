@@ -11,6 +11,9 @@
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
 //! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
+//! - `console <store> [addr]` -> console web lab chỉ đọc (HTTP tối giản tự
+//!   viết bằng std: chỉ GET, trần kích thước request, timeout). Chưa có đăng
+//!   nhập/phân quyền — mặc định nghe localhost, chỉ dùng lab.
 //! - `PING` -> `PONG`
 //!
 //! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
@@ -716,6 +719,365 @@ fn issue_code(store: &str, site: &str, edge: &str) {
     println!("{code}");
 }
 
+// ---- Console lab chỉ đọc -------------------------------------------------
+// HTTP tối giản bằng std, không thêm dependency. Chỉ GET các đường cố định;
+// request có trần kích thước và timeout; không ghi bất cứ thứ gì. Chưa có
+// đăng nhập/phân quyền nên chỉ dùng lab/localhost (xem docs/SECURITY.md).
+
+const CONSOLE_HTML: &str = include_str!("console.html");
+const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
+const LOGO_DARK_SVG: &str = include_str!("../../../assets/logo-dark.svg");
+const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// JSON trạng thái chỉ đọc từ nội dung sổ đăng ký. Chỉ xuất site/edge/địa chỉ
+/// overlay và phiên bản cấu hình — không khoá công khai, không vân tay chứng
+/// chỉ, không mã đăng ký (kể cả dạng băm). Sổ chưa có (None) = chưa site thật.
+fn console_status_json(store_text: Option<&str>) -> Result<String, String> {
+    let mut edges = Vec::new();
+    let mut config_version: u64 = 0;
+    if let Some(text) = store_text {
+        let mut section = "edges";
+        for (idx, line) in text.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            match line {
+                "#codes" => section = "codes",
+                "#config-version" => section = "version",
+                _ => match section {
+                    "edges" => {
+                        let f: Vec<&str> = line.split('\t').collect();
+                        if f.len() != 5 && f.len() != 6 {
+                            return Err(format!("sổ đăng ký hỏng dòng {}", idx + 1));
+                        }
+                        edges.push(format!(
+                            "{{\"site\":\"{}\",\"edge\":\"{}\",\"overlay_ip\":\"{}\"}}",
+                            json_escape(f[0]),
+                            json_escape(f[1]),
+                            json_escape(f[3])
+                        ));
+                    }
+                    "version" => {
+                        config_version = line
+                            .parse::<u64>()
+                            .map_err(|_| format!("sổ đăng ký hỏng dòng {}", idx + 1))?;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    Ok(format!(
+        "{{\"version\":\"{}\",\"config_version\":{},\"edges\":[{}]}}",
+        env!("CARGO_PKG_VERSION"),
+        config_version,
+        edges.join(",")
+    ))
+}
+
+/// Định tuyến thuần của console: (mã HTTP, content-type, thân). Tách riêng để
+/// test không cần mở socket.
+fn console_route(
+    method: &str,
+    path: &str,
+    store_text: Option<&str>,
+) -> (u16, &'static str, Vec<u8>) {
+    if method != "GET" {
+        return (
+            405,
+            "text/plain; charset=utf-8",
+            b"chi doc: chi ho tro GET\n".to_vec(),
+        );
+    }
+    let path = path.split('?').next().unwrap_or("/");
+    match path {
+        "/" | "/index.html" => (
+            200,
+            "text/html; charset=utf-8",
+            CONSOLE_HTML.as_bytes().to_vec(),
+        ),
+        "/logo.svg" => (200, "image/svg+xml", LOGO_SVG.as_bytes().to_vec()),
+        "/logo-dark.svg" => (200, "image/svg+xml", LOGO_DARK_SVG.as_bytes().to_vec()),
+        "/favicon.svg" => (200, "image/svg+xml", FAVICON_SVG.as_bytes().to_vec()),
+        "/api/status" => match console_status_json(store_text) {
+            Ok(json) => (200, "application/json", json.into_bytes()),
+            Err(_) => (
+                500,
+                "application/json",
+                b"{\"error\":\"registry-unreadable\"}".to_vec(),
+            ),
+        },
+        _ => (
+            404,
+            "text/plain; charset=utf-8",
+            b"khong tim thay\n".to_vec(),
+        ),
+    }
+}
+
+/// Host có thuộc loopback không: `127.0.0.1`, `localhost` (không phân biệt
+/// hoa/thường) hoặc `[::1]`, có hoặc không kèm cổng hợp lệ. Mọi dạng khác
+/// (kể cả thiếu Host, userinfo, cổng hỏng) đều không thuộc loopback.
+fn host_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.trim();
+    if host.is_empty() || host.contains('@') || host.contains(char::is_whitespace) {
+        return false;
+    }
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        // Dạng IPv6 trong ngoặc vuông: [::1] hoặc [::1]:cổng.
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (addr, port)
+    } else if let Some((name, p)) = host.rsplit_once(':') {
+        if name.contains(':') {
+            return false; // IPv6 không ngoặc vuông không phải Host hợp lệ.
+        }
+        (name, Some(p))
+    } else {
+        (host, None)
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port
+                .parse::<u32>()
+                .map(|p| p == 0 || p > 65535)
+                .unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+struct ConsoleHead {
+    method: String,
+    path: String,
+    host: Option<String>,
+}
+
+/// Đọc phần đầu request console với deadline TỔNG (không phải timeout cho
+/// từng lần đọc): trước mỗi lần đọc, timeout của socket được đặt lại bằng
+/// thời gian còn lại tới deadline, nên client nhỏ giọt (slowloris) vẫn bị
+/// cắt đúng hạn. Trần: tổng 8 KiB, tối đa 32 dòng header (quá -> 431),
+/// quá deadline -> 408, hỏng định dạng -> 400. Trả Ok(None) nếu client đóng
+/// kết nối trước khi gửi byte nào.
+fn read_console_head<R: Read>(
+    reader: &mut R,
+    deadline: std::time::Instant,
+    set_timeout: &mut dyn FnMut(std::time::Duration),
+) -> Result<Option<ConsoleHead>, u16> {
+    let mut buf: Vec<u8> = Vec::new();
+    let head_len = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            break pos + 2;
+        }
+        if buf.len() > 8192 {
+            return Err(431);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(408);
+        }
+        set_timeout(remaining);
+        let mut chunk = [0u8; 1024];
+        let want = chunk.len().min(8193 - buf.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return if buf.is_empty() { Ok(None) } else { Err(400) },
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(408)
+            }
+            Err(_) => return Err(400),
+        }
+    };
+    if head_len > 8192 {
+        return Err(431);
+    }
+    let text = std::str::from_utf8(&buf[..head_len]).map_err(|_| 400u16)?;
+    let mut lines = text.lines();
+    let request_line = lines.next().ok_or(400u16)?;
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return Err(400);
+    };
+    let (method, path) = (method.to_string(), path.to_string());
+    let mut host: Option<String> = None;
+    let mut header_count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        if header_count > 32 {
+            return Err(431);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(400);
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(400); // Host trùng: mơ hồ, từ chối.
+            }
+            host = Some(value.trim().to_string());
+        }
+    }
+    Ok(Some(ConsoleHead { method, path, host }))
+}
+
+/// Mọi phản hồi console — kể cả lỗi 403/408/431/500 — đều đi qua đây để
+/// luôn đủ header bảo mật như đường chính.
+fn write_console_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(body);
+}
+
+fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) {
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu request.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    };
+    let timeout_handle = match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    };
+    let mut set_timeout = |remaining: std::time::Duration| {
+        let _ = timeout_handle.set_read_timeout(Some(remaining));
+    };
+    let head = match read_console_head(&mut reader, deadline, &mut set_timeout) {
+        Ok(Some(head)) => head,
+        Ok(None) => return,
+        Err(status) => {
+            let body: &[u8] = match status {
+                408 => b"request timeout\n",
+                431 => b"request header too large\n",
+                _ => b"bad request\n",
+            };
+            write_console_response(&mut stream, status, "text/plain; charset=utf-8", body);
+            return;
+        }
+    };
+    // Nghe loopback thì Host phải thuộc loopback (chống DNS rebinding);
+    // Host lạ hoặc thiếu -> 403.
+    if bind_loopback && !host_is_loopback(head.host.as_deref()) {
+        write_console_response(
+            &mut stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"host khong thuoc loopback\n",
+        );
+        return;
+    }
+    // Sổ đọc tươi mỗi request; chưa có file = chưa có site thật, lỗi khác
+    // thì trả 500 (đủ header bảo mật như đường chính) thay vì giả lập dữ liệu.
+    let store_text = match std::fs::read_to_string(store_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            write_console_response(
+                &mut stream,
+                500,
+                "application/json",
+                b"{\"error\":\"registry-unreadable\"}",
+            );
+            return;
+        }
+    };
+    let (status, content_type, body) =
+        console_route(&head.method, &head.path, store_text.as_deref());
+    write_console_response(&mut stream, status, content_type, &body);
+}
+
+fn run_console(store: &str, addr: &str) {
+    let listener = TcpListener::bind(addr).expect("bind console");
+    let loopback = listener
+        .local_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    println!(
+        "SDWANLITE console {} (chi doc, lab) http://{addr}/",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !loopback {
+        eprintln!(
+            "CANH BAO: console chua co dang nhap/phan quyen, dang nghe ngoai localhost ({addr}) — chi dung lab"
+        );
+    }
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(tcp) => {
+                if active.load(std::sync::atomic::Ordering::SeqCst) >= 32 {
+                    drop(tcp);
+                    continue;
+                }
+                active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let active_done = Arc::clone(&active);
+                let store = store.to_string();
+                std::thread::spawn(move || {
+                    handle_console(tcp, &store, loopback);
+                    active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            Err(e) => eprintln!("console accept error: {e}"),
+        }
+    }
+}
+
 #[allow(deprecated)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -737,6 +1099,16 @@ fn main() {
             "{}",
             signing_public_key_hex(&load_or_create_signing_seed(store))
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("console") {
+        // console <store> [addr] — console lab chỉ đọc, mặc định localhost.
+        let Some(store) = args.get(2) else {
+            eprintln!("dùng: console <store> [addr]");
+            std::process::exit(2);
+        };
+        let addr = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:51823");
+        run_console(store, addr);
         return;
     }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
@@ -822,6 +1194,133 @@ mod tests {
         )
         .unwrap();
         let _ = Registry::load(path.to_str().unwrap());
+    }
+
+    #[test]
+    fn console_status_empty_registry_is_honest() {
+        let json = console_status_json(None).unwrap();
+        assert!(json.contains("\"edges\":[]"), "{json}");
+        assert!(json.contains("\"config_version\":0"), "{json}");
+    }
+
+    #[test]
+    fn console_status_never_leaks_keys_or_codes() {
+        let store = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\tabc123\n#codes\nhub\tedge-2\tdeadbeef\t9999999999\n#config-version\n7\n";
+        let json = console_status_json(Some(store)).unwrap();
+        assert!(json.contains("\"site\":\"hub\""), "{json}");
+        assert!(json.contains("\"overlay_ip\":\"10.77.0.1\""), "{json}");
+        assert!(json.contains("\"config_version\":7"), "{json}");
+        assert!(!json.contains("AAAAAAAA"), "khoá công khai bị lộ: {json}");
+        assert!(!json.contains("deadbeef"), "băm mã bị lộ: {json}");
+        assert!(!json.contains("abc123"), "vân tay bị lộ: {json}");
+        assert!(!json.contains("203.0.113.10"), "endpoint bị lộ: {json}");
+    }
+
+    #[test]
+    fn console_route_is_read_only_and_labelled() {
+        let (status, _, body) = console_route("POST", "/api/status", None);
+        assert_eq!(status, 405);
+        assert!(body.is_empty() || !String::from_utf8_lossy(&body).contains("edges"));
+        let (status, content_type, body) = console_route("GET", "/", None);
+        assert_eq!(status, 200);
+        assert!(content_type.starts_with("text/html"));
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("DEMO"), "thiếu nhãn DEMO");
+        assert!(
+            html.contains("Chưa có đăng nhập"),
+            "thiếu cảnh báo đăng nhập"
+        );
+        assert!(
+            html.contains("Chưa có site thật"),
+            "thiếu trạng thái trống thật"
+        );
+        let (status, _, _) = console_route("GET", "/khong-co", None);
+        assert_eq!(status, 404);
+        let (status, _, _) = console_route("GET", "/api/status?x=1", None);
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn console_host_must_be_loopback() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:51823",
+            "localhost",
+            "LOCALHOST:51823",
+            "[::1]",
+            "[::1]:51823",
+        ] {
+            assert!(host_is_loopback(Some(ok)), "{ok} phải được nhận");
+        }
+        for bad in [
+            "example.com",
+            "example.com:51823",
+            "127.0.0.1.evil.example",
+            "192.168.1.10:51823",
+            "0.0.0.0",
+            "[::2]:51823",
+            "::1",
+            "localhost:0",
+            "localhost:99999",
+            "localhost:abc",
+            "user@localhost",
+            "",
+        ] {
+            assert!(!host_is_loopback(Some(bad)), "{bad} phải bị từ chối");
+        }
+        assert!(!host_is_loopback(None), "thiếu Host phải bị từ chối");
+    }
+
+    #[test]
+    fn console_head_rejects_more_than_32_headers() {
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for i in 0..32 {
+            req.push_str(&format!("X-Test-{i}: 1\r\n"));
+        }
+        req.push_str("\r\n");
+        // Host + 32 header phụ = 33 dòng header -> 431, không xử lý tiếp.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut set_timeout = |_| {};
+        let err = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
+            .err()
+            .expect("33 header phải bị từ chối");
+        assert_eq!(err, 431);
+        // Đúng 32 dòng header thì qua.
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: localhost:51823\r\n");
+        for i in 0..31 {
+            req.push_str(&format!("X-Test-{i}: 1\r\n"));
+        }
+        req.push_str("\r\n");
+        let head = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
+            .unwrap()
+            .expect("32 header phải qua");
+        assert_eq!(head.host.as_deref(), Some("localhost:51823"));
+    }
+
+    #[test]
+    fn console_head_total_deadline_cuts_slowloris() {
+        // Deadline đã hết trước khi đọc: từ chối 408 ngay, không đọc tiếp,
+        // dù dữ liệu đang chờ sẵn (deadline là tổng, không theo từng lần đọc).
+        let req = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut timeouts = Vec::new();
+        let mut set_timeout = |remaining: std::time::Duration| timeouts.push(remaining);
+        let err = read_console_head(&mut &req[..], deadline, &mut set_timeout)
+            .err()
+            .expect("quá deadline tổng phải bị từ chối");
+        assert_eq!(err, 408);
+        // Còn hạn: timeout đặt cho socket không vượt quá thời gian còn lại.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let head = read_console_head(&mut &req[..], deadline, &mut set_timeout)
+            .unwrap()
+            .expect("trong hạn phải qua");
+        assert_eq!(head.method, "GET");
+        assert!(
+            timeouts
+                .iter()
+                .all(|t| *t <= std::time::Duration::from_millis(200)),
+            "timeout socket vượt deadline tổng: {timeouts:?}"
+        );
     }
 
     #[test]
