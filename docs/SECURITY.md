@@ -16,8 +16,14 @@
 - Riêng tư: telemetry chỉ gồm số đo mạng cần thiết; nhận diện ứng dụng sâu
   phải khai báo rõ dữ liệu thu thập và cho phép tắt.
 
-- Console lab (có đăng nhập/phân quyền, đã chứng minh trong lab): HTTP tối
-  giản tự viết bằng thư viện chuẩn, trần kích thước phần đầu request 8 KiB,
+- Console lab (có đăng nhập/phân quyền, đã chứng minh trong lab): TLS
+  tích hợp mặc định bằng rustls, chứng chỉ tự sinh riêng cho console
+  (SAN localhost/127.0.0.1/::1, khoá riêng 0600 ngay từ lúc tạo), vân
+  tay SHA-256 in ở console máy chủ và lệnh `console-fingerprint` để
+  người dùng so khớp/ghim khi trình duyệt cảnh báo chứng chỉ tự ký;
+  không so khớp vân tay thì không tiếp tục. HTTP rõ chỉ nghe loopback
+  khi chọn rõ `--http`, nghe ngoài loopback qua HTTP bị từ chối khởi
+  động. HTTP tối giản tự viết bằng thư viện chuẩn, trần phần đầu 8 KiB,
   tối đa 32 dòng header (quá thì trả 431), thân request tối đa 16 KiB,
   deadline tổng 5 giây cho toàn bộ việc đọc phần đầu + thân (không phải mỗi
   lần đọc một timeout riêng, chống slowloris; quá hạn trả 408), giới hạn kết
@@ -38,9 +44,11 @@
 - Phiên đăng nhập: token ngẫu nhiên 32 byte từ nguồn an toàn của hệ điều
   hành, máy chủ chỉ lưu băm SHA-256 của token phiên và CSRF token. Cookie
   `HttpOnly` + `SameSite=Strict` + `Path=/`, hạn mặc định 8 giờ; thêm
-  `Secure` khi console chạy sau TLS (biến môi trường
-  `SDWAN_CONSOLE_SECURE_COOKIE=1` hoặc reverse proxy báo
-  `X-Forwarded-Proto: https`). Đăng xuất huỷ phiên; đổi/đặt lại mật khẩu
+  `Secure` mặc định khi console chạy TLS tích hợp (hoặc biến môi trường
+  `SDWAN_CONSOLE_SECURE_COOKIE=1`; `X-Forwarded-Proto` chỉ được tin khi
+  vận hành viên bật rõ `SDWAN_CONSOLE_TRUST_PROXY=1` sau reverse proxy
+  thật, client tự gửi header này không có tác dụng). Đăng xuất huỷ
+  phiên; đổi/đặt lại mật khẩu
   huỷ mọi phiên của tài khoản đó. Mọi thao tác ghi yêu cầu CSRF token qua
   header, kèm kiểm tra Origin cùng Host và thân JSON.
 - Chống dò mật khẩu: khoá tạm theo tên đăng nhập + địa chỉ nguồn sau 5 lần
@@ -49,16 +57,46 @@
   giả để không lộ tài khoản có tồn tại hay không.
 - Audit log `<store>.audit.log` quyền 0600: đăng nhập thành/bại/bị khoá,
   thiết lập admin đầu tiên, tạo tài khoản, đổi quyền, đổi/đặt lại mật khẩu,
-  xoá tài khoản, đăng xuất. Không ghi mật khẩu hay token vào audit log, có
-  kiểm chứng trong lab-test.
-- Giới hạn thật của console: HTTP trên localhost cho lab, chưa có TLS tích
-  hợp. Nghe ngoài localhost thì in cảnh báo; muốn phơi ra mạng phải đặt sau
-  reverse proxy TLS, không mở thẳng ra Internet và không tuyên bố an toàn
-  Internet. Pilot chi nhánh thật vẫn BLOCK: cần chứng minh áp overlay lên
-  interface thật, pentest theo Rules of Engagement và phê duyệt riêng.
+  xoá tài khoản, đăng xuất, đăng ký/đổi danh tính edge, xoay/thu hồi/
+  rollback khoá ký, khôi phục admin. Không ghi mật khẩu hay token vào
+  audit log, có kiểm chứng trong lab-test.
+- Khôi phục mất admin duy nhất qua truy cập file máy chủ:
+  `SDWAN_RECOVERY_PASSWORD=... recover-admin <store> <username>` đặt lại
+  một tài khoản thành admin (mật khẩu không qua argv), ghi audit
+  `admin_recovery`; phải khởi động lại console để huỷ mọi phiên cũ.
+- Giới hạn thật của console: chứng chỉ tự ký không được trình duyệt tin
+  mặc định, người dùng phải so khớp vân tay qua kênh tin cậy; TLS tích
+  hợp không đồng nghĩa an toàn khi mở thẳng ra Internet. Pilot chi
+  nhánh thật vẫn BLOCK: cần chứng minh áp overlay lên interface thật,
+  pentest độc lập theo Rules of Engagement và phê duyệt riêng.
 - Cấu hình ký số (lab đã chứng minh): controller giữ khoá ký riêng quyền
-  0600, edge ghim khoá công khai; gói cấu hình sai chữ ký/sai người nhận/
-  hạ cấp phiên bản bị từ chối; áp nguyên tử, health-check thất bại tự
+  0600 và zeroize trong bộ nhớ khi drop, edge ghim khoá công khai trong
+  sổ neo tin cậy bền `<state_dir>/trust-anchor.tsv` (0600); kiểm chữ ký
+  nghiêm ngặt (`verify_strict`), gói sai chữ ký/sai người nhận/hạ cấp/
+  vượt trần 256 KiB bị từ chối; áp nguyên tử, health-check thất bại tự
   rollback, mốc phiên bản cao nhất không hạ kể cả khi rollback thủ công.
-  Chưa chứng minh: áp overlay thật lên interface, health-check lưu lượng
-  thật, xoay khoá ký.
+- Xoay/thu hồi khoá ký (lab đã chứng minh): `rotate-signing-key` giữ
+  khoá cũ dự phòng `.prev` (0600) để rollback bằng
+  `rollback-signing-key`, `purge-previous-signing-key` xoá dự phòng khi
+  mọi edge đã nhận khoá mới, `revoke-signing-key` không giữ dự phòng.
+  Cả hai phát tuyên bố xoay khoá do khoá cũ ký; edge chỉ nhận khoá mới
+  qua `trust-rotate` khi khoá cũ đang active ký tuyên bố khớp, khoá cũ
+  thành superseded (chỉ kiểm rollback) hoặc revoked (chặn mọi gói kể
+  cả rollback). Cần khởi động lại controller để dùng khoá mới. Thu hồi
+  cục bộ qua `trust-revoke`, không thu hồi được khoá active cuối cùng.
+- Sổ đăng ký validate ngữ nghĩa khi nạp (fail-closed): tên/khoá/vân
+  tay/endpoint dạng chuẩn, IP overlay dạng chuẩn trong dải, không trùng
+  site/edge/IP/khoá/vân tay/mã chờ, thứ tự mục cố định. Đăng ký lại/đổi
+  danh tính bắt buộc mã một lần mới; khoá/vân tay thuộc edge khác bị từ
+  chối. Mutex poison fail-closed. Khoá identity/TLS tạo 0600 ngay từ
+  đầu. Tmp ghi nguyên tử duy nhất và dọn khi lỗi.
+- Dependency: SBOM sinh từ Cargo.lock ở docs/SBOM.md, verify kiểm lệch.
+  `cargo audit` chưa chạy được vì công cụ không có sẵn trên máy lab
+  (kiểm tra 2026-12-26); chưa rà được không đồng nghĩa không có CVE.
+  rustls trong lock là 0.23.49, rustls-webpki 0.103.17.
+- Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
+  `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
+  mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc
+  lập ngoài đội.
+- Chưa chứng minh: áp overlay thật lên interface, health-check lưu
+  lượng thật, thiết bị/mạng thật, pháp lý dữ liệu.

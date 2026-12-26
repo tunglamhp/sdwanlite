@@ -11,9 +11,32 @@ use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use sdwan_core::{
-    accepts_version, render_wireguard_config, EdgeRecord, MetricsSmoother, Path, PathMetrics,
-    PathSelector, SignedConfig, SlaProfile,
+    accepts_version, render_wireguard_config, rotation_statement, valid_signing_public_key_hex,
+    verify_bytes_strict, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector,
+    SignedConfig, SlaProfile, TrustAnchor,
 };
+
+/// Trần kích thước gói cấu hình đọc từ file/state (chống cạn bộ nhớ).
+const MAX_BUNDLE_BYTES: u64 = 256 * 1024;
+
+/// Đọc file văn bản có trần kích thước; vượt trần là lỗi rõ ràng.
+fn read_bounded_bytes(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file-too-large",
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_text(path: &std::path::Path, max: u64) -> std::io::Result<String> {
+    String::from_utf8(read_bounded_bytes(path, max)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -21,7 +44,11 @@ fn main() {
         Some("echo") => echo(args.get(2).map(String::as_str).unwrap_or("0.0.0.0:51821")),
         Some("probe") => {
             let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:51821");
-            let count: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+            let count: u32 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20)
+                .min(10_000);
             probe(addr, count);
         }
         Some("simulate") => simulate(),
@@ -127,12 +154,47 @@ fn main() {
                 eprintln!("dùng: apply-config-file <file> <site> <edge> <config_pubkey_hex> <state_dir> <wg_private_key_file>");
                 std::process::exit(2);
             };
-            let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
-                eprintln!("ERR không đọc được gói cấu hình: {e}");
-                std::process::exit(1);
-            });
+            let text = read_bounded_text(std::path::Path::new(file), MAX_BUNDLE_BYTES)
+                .unwrap_or_else(|e| {
+                    eprintln!("ERR không đọc được gói cấu hình (trần 256 KiB): {e}");
+                    std::process::exit(1);
+                });
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             apply_bundle(&lines, site, edge, pubkey, state, wgkey);
+        }
+        Some("trust-anchor") => {
+            // trust-anchor <state_dir> <config_pubkey_hex> — ghim neo tin
+            // cậy ban đầu (chỉ khi chưa có; đã có thì in trạng thái).
+            let (Some(state), Some(pubkey)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: trust-anchor <state_dir> <config_pubkey_hex>");
+                std::process::exit(2);
+            };
+            trust_anchor_pin(state, pubkey);
+        }
+        Some("trust-status") => {
+            let Some(state) = args.get(2) else {
+                eprintln!("dùng: trust-status <state_dir>");
+                std::process::exit(2);
+            };
+            trust_status(state);
+        }
+        Some("trust-rotate") => {
+            // trust-rotate <state_dir> <rotation_file> — nhận khoá ký mới
+            // theo tuyên bố do khoá cũ đang active ký.
+            let (Some(state), Some(file)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: trust-rotate <state_dir> <rotation_file>");
+                std::process::exit(2);
+            };
+            trust_rotate(state, file);
+        }
+        Some("trust-revoke") => {
+            // trust-revoke <state_dir> <config_pubkey_hex> — thu hồi khoá
+            // qua truy cập file cục bộ (quản trị viên tại thiết bị).
+            let (Some(state), Some(pubkey)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: trust-revoke <state_dir> <config_pubkey_hex>");
+                std::process::exit(2);
+            };
+            trust_revoke(state, pubkey);
         }
         Some("rollback") => {
             // rollback ... <site> <edge> <config_pubkey_hex> <wg_private_key_file>
@@ -148,14 +210,17 @@ fn main() {
             rollback(state, site, edge, pubkey, wgkey);
         }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | rollback ...", env!("CARGO_PKG_VERSION"));
+            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
     }
 }
 
 fn echo(addr: &str) {
-    let socket = UdpSocket::bind(addr).expect("bind echo");
+    let socket = UdpSocket::bind(addr).unwrap_or_else(|e| {
+        eprintln!("ERR không nghe echo tại {addr}: {e}");
+        std::process::exit(1);
+    });
     println!("echo listening on {addr}");
     let mut buf = [0u8; 2048];
     loop {
@@ -171,7 +236,10 @@ fn echo(addr: &str) {
 /// Đo một đường bằng gói echo UDP có số thứ tự; trả số đo đã làm mượt.
 fn probe(addr: &str, count: u32) {
     let socket = UdpSocket::bind("0.0.0.0:0").expect("bind probe");
-    socket.connect(addr).expect("connect probe");
+    socket.connect(addr).unwrap_or_else(|e| {
+        eprintln!("ERR không kết nối probe tới {addr}: {e}");
+        std::process::exit(1);
+    });
     socket
         .set_read_timeout(Some(Duration::from_millis(500)))
         .expect("timeout");
@@ -322,24 +390,59 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
+/// Ghi file mới quyền cho trước ngay từ lúc tạo (create_new + mode,
+/// không cửa sổ umask, không đi theo symlink có sẵn), fsync + sync thư mục.
+fn write_new_file(path: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Some(parent) = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[allow(deprecated)]
 fn load_or_create_identity(cert_path: &str, key_path: &str) -> (Vec<u8>, Vec<u8>) {
-    match (std::fs::read(cert_path), std::fs::read(key_path)) {
-        (Ok(cert), Ok(key)) => return (cert, key),
-        (Err(_), Err(_)) => {}
+    match (
+        read_bounded_bytes(std::path::Path::new(cert_path), 64 * 1024),
+        read_bounded_bytes(std::path::Path::new(key_path), 64 * 1024),
+    ) {
+        (Ok(cert), Ok(key)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Khoá có sẵn quyền rộng hơn 0600: siết lại ngay khi nạp.
+                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            return (cert, key);
+        }
+        (Err(e1), Err(e2))
+            if e1.kind() == std::io::ErrorKind::NotFound
+                && e2.kind() == std::io::ErrorKind::NotFound => {}
         _ => panic!("chỉ còn một nửa cặp danh tính edge — dừng để tránh mất danh tính đã đăng ký"),
     }
     let certified = rcgen::generate_simple_self_signed(vec!["sdwan-edge".to_string()])
         .expect("generate edge identity");
     let cert_der = certified.cert.der().to_vec();
     let key_der = certified.key_pair.serialize_der();
-    std::fs::write(cert_path, &cert_der).expect("write identity cert");
-    std::fs::write(key_path, &key_der).expect("write identity key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Khoá riêng 0600 ngay từ lúc tạo, trước chứng chỉ: crash giữa chừng
+    // để lại nửa cặp và lần sau dừng ồn ào.
+    write_new_file(key_path, &key_der, 0o600).expect("write identity key 0600");
+    write_new_file(cert_path, &cert_der, 0o644).expect("write identity cert");
     (cert_der, key_der)
 }
 
@@ -351,7 +454,14 @@ fn controller_command(
     identity_key: &str,
     command: &str,
 ) -> Vec<String> {
-    let tcp = TcpStream::connect(ctrl).expect("connect controller");
+    if !valid_signing_public_key_hex(&pin_sha256_hex.to_ascii_lowercase()) {
+        eprintln!("ERR vân tay chứng chỉ controller phải là hex 64 ký tự");
+        std::process::exit(2);
+    }
+    let tcp = TcpStream::connect(ctrl).unwrap_or_else(|e| {
+        eprintln!("ERR không kết nối controller {ctrl}: {e}");
+        std::process::exit(1);
+    });
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let (cert_der, key_der) = load_or_create_identity(identity_cert, identity_key);
@@ -379,9 +489,12 @@ fn controller_command(
         .expect("send command");
     let mut reader = BufReader::new(stream);
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
-        if lines.len() > 10_000 {
-            break;
+        // Trần tổng phản hồi: tối đa 4096 dòng / 1 MiB.
+        if lines.len() > 4096 || total_bytes > 1024 * 1024 {
+            eprintln!("ERR phản hồi controller vượt trần kích thước");
+            std::process::exit(1);
         }
         let mut buf = Vec::new();
         match reader.by_ref().take(8193).read_until(b'\n', &mut buf) {
@@ -393,6 +506,7 @@ fn controller_command(
         match Ok::<usize, std::io::Error>(line.len()) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
+                total_bytes += line.len();
                 let line = line.trim_end().to_string();
                 let done = line == "END" || line.starts_with("OK ") || line.starts_with("ERR");
                 lines.push(line);
@@ -439,10 +553,11 @@ fn wg_config(
     identity_cert: &str,
     identity_key: &str,
 ) {
-    let private_key = std::fs::read_to_string(private_key_file)
+    let private_key = read_bounded_text(std::path::Path::new(private_key_file), 4096)
         .expect("read private key file")
         .trim()
         .to_string();
+    tighten_key_file(private_key_file);
     let mut peers: Vec<EdgeRecord> = Vec::new();
     for line in controller_command(
         ctrl,
@@ -481,11 +596,18 @@ fn wg_config(
     );
 }
 
-/// Ghi nguyên tử một file: tmp duy nhất (pid) tạo mới quyền 0600, không đi
-/// theo symlink có sẵn, fsync + rename + sync thư mục.
+/// Ghi nguyên tử một file: tmp duy nhất (pid + nano + đếm) tạo mới quyền
+/// 0600, không đi theo symlink có sẵn, fsync + rename + sync thư mục.
+/// Tmp sót từ crash không chặn lần ghi sau; lỗi thì dọn tmp.
 fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp{}-{nanos}-{n}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -496,12 +618,243 @@ fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
         let mut file = opts.open(&tmp)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::File::open(parent)?.sync_all()?;
+    result
+}
+
+/// Siết file khoá riêng overlay về 0600 nếu đang rộng hơn, kèm cảnh báo.
+fn tighten_key_file(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                eprintln!("WARN file khoá riêng {path} quyền rộng hơn 0600, đã siết lại");
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+// ---- Neo tin cậy bền (trust anchor) -------------------------------------
+// Sổ khoá công khai ký cấu hình ở <state_dir>/trust-anchor.tsv (0600).
+// Lần áp đầu tiên ghim khoá được truyền vào; sau đó khoá truyền vào phải
+// khớp trạng thái trong sổ: gói mới chỉ từ khoá active, rollback từ khoá
+// active/superseded, khoá revoked bị từ chối mọi trường hợp. Đổi khoá
+// phải qua tuyên bố xoay khoá do khoá cũ ký (trust-rotate) hoặc thu hồi
+// cục bộ qua truy cập file (trust-revoke) — không đổi lặng lẽ bằng argv.
+
+fn anchor_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("trust-anchor.tsv")
+}
+
+fn load_anchor(dir: &std::path::Path) -> Result<Option<TrustAnchor>, String> {
+    match read_bounded_text(&anchor_path(dir), 64 * 1024) {
+        Ok(text) => TrustAnchor::parse(&text)
+            .map(Some)
+            .ok_or_else(|| "sổ neo tin cậy hỏng — từ chối (fail-closed)".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("đọc sổ neo tin cậy: {e}")),
+    }
+}
+
+fn save_anchor(dir: &std::path::Path, anchor: &TrustAnchor) -> Result<(), String> {
+    write_atomic(&anchor_path(dir), &anchor.render())
+        .map_err(|e| format!("ghi sổ neo tin cậy: {e}"))
+}
+
+/// Kiểm khoá sắp dùng với sổ neo; chưa có sổ thì ghim khoá này làm neo
+/// ban đầu (lần đầu phải nhận khoá qua kênh tin cậy, ghi rõ trong docs).
+fn check_anchor(dir: &std::path::Path, pubkey_hex: &str, for_rollback: bool) -> Result<(), String> {
+    let pubkey = pubkey_hex.to_ascii_lowercase();
+    if !valid_signing_public_key_hex(&pubkey) {
+        return Err("khoá công khai ký cấu hình phải là hex 64 ký tự".to_string());
+    }
+    match load_anchor(dir)? {
+        Some(anchor) => {
+            let ok = if for_rollback {
+                anchor.trusts_for_rollback(&pubkey)
+            } else {
+                anchor.trusts_for_new(&pubkey)
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "khoá ký {} không được tin cho thao tác này (trạng thái: {}); dùng trust-rotate/trust-status",
+                    &pubkey[..16],
+                    anchor
+                        .status_of(&pubkey)
+                        .map(|s| s.as_str())
+                        .unwrap_or("không có trong sổ")
+                ))
+            }
+        }
+        None => {
+            let anchor = TrustAnchor::new_active(&pubkey)
+                .ok_or_else(|| "khoá công khai không hợp lệ".to_string())?;
+            save_anchor(dir, &anchor)?;
+            eprintln!(
+                "WARN đã ghim neo tin cậy ban đầu {}…; khoá đầu tiên phải đến từ kênh tin cậy",
+                &pubkey[..16]
+            );
+            Ok(())
+        }
+    }
+}
+
+fn trust_anchor_pin(state_dir: &str, pubkey_hex: &str) {
+    let dir = std::path::Path::new(state_dir);
+    let _lock = state_lock(dir).unwrap_or_else(|e| {
+        eprintln!("ERR khoá state: {e}");
+        std::process::exit(1);
+    });
+    let pubkey = pubkey_hex.to_ascii_lowercase();
+    match load_anchor(dir) {
+        Ok(Some(anchor)) => {
+            if anchor.trusts_for_new(&pubkey) {
+                println!("OK neo tin cậy đã ghim khoá này (active)");
+            } else {
+                eprintln!(
+                    "ERR sổ neo đã có khoá khác; đổi khoá phải qua trust-rotate, không ghi đè"
+                );
+                std::process::exit(1);
+            }
+        }
+        Ok(None) => {
+            let Some(anchor) = TrustAnchor::new_active(&pubkey) else {
+                eprintln!("ERR khoá công khai phải là hex 64 ký tự");
+                std::process::exit(2);
+            };
+            if let Err(e) = save_anchor(dir, &anchor) {
+                eprintln!("ERR {e}");
+                std::process::exit(1);
+            }
+            println!("OK đã ghim neo tin cậy ban đầu {pubkey}");
+        }
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn trust_status(state_dir: &str) {
+    let dir = std::path::Path::new(state_dir);
+    match load_anchor(dir) {
+        Ok(Some(anchor)) => {
+            for (key, status) in &anchor.entries {
+                println!("{key} {}", status.as_str());
+            }
+        }
+        Ok(None) => println!("chưa ghim neo tin cậy"),
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn trust_rotate(state_dir: &str, rotation_file: &str) {
+    let dir = std::path::Path::new(state_dir);
+    let _lock = state_lock(dir).unwrap_or_else(|e| {
+        eprintln!("ERR khoá state: {e}");
+        std::process::exit(1);
+    });
+    let fail = |msg: &str| -> ! {
+        eprintln!("ERR {msg}");
+        std::process::exit(1);
+    };
+    let text = read_bounded_text(std::path::Path::new(rotation_file), 16 * 1024)
+        .unwrap_or_else(|e| fail(&format!("đọc tuyên bố xoay khoá: {e}")));
+    let mut old = None;
+    let mut new = None;
+    let mut kind = None;
+    let mut signature = None;
+    for line in text.lines() {
+        match line.split_once(' ') {
+            Some(("old", v)) if old.is_none() => old = Some(v.to_string()),
+            Some(("new", v)) if new.is_none() => new = Some(v.to_string()),
+            Some(("kind", v)) if kind.is_none() => kind = Some(v.to_string()),
+            Some(("SIGNATURE", v)) if signature.is_none() => signature = Some(v.to_string()),
+            _ if line == "sdwanlite-signing-rotation-v1" => {}
+            _ => fail("tuyên bố xoay khoá có dòng lạ/trùng"),
+        }
+    }
+    let (Some(old), Some(new), Some(kind), Some(signature)) = (old, new, kind, signature) else {
+        fail("tuyên bố xoay khoá thiếu trường");
+    };
+    if kind != "rotate" && kind != "revoke-old" {
+        fail("loại xoay khoá không hợp lệ");
+    }
+    let mut anchor = match load_anchor(dir) {
+        Ok(Some(anchor)) => anchor,
+        Ok(None) => fail("chưa ghim neo tin cậy; ghim khoá cũ trước bằng trust-anchor"),
+        Err(e) => fail(&e),
+    };
+    if !anchor.trusts_for_new(&old) {
+        fail("khoá cũ trong tuyên bố không phải khoá active của sổ neo");
+    }
+    let statement = rotation_statement(&old, &new, &kind);
+    if !verify_bytes_strict(&old, statement.as_bytes(), &signature) {
+        fail("chữ ký tuyên bố xoay khoá không khớp khoá cũ");
+    }
+    if !anchor.apply_rotation(&old, &new) {
+        fail("không áp được xoay khoá (khoá mới đã có trong sổ?)");
+    }
+    if kind == "revoke-old" && !anchor.revoke(&old) {
+        fail("không thu hồi được khoá cũ sau xoay");
+    }
+    if let Err(e) = save_anchor(dir, &anchor) {
+        fail(&e);
+    }
+    println!(
+        "OK đã xoay khoá ký: cũ {}… -> mới {}… ({kind})",
+        &old[..16],
+        &new[..16]
+    );
+}
+
+fn trust_revoke(state_dir: &str, pubkey_hex: &str) {
+    let dir = std::path::Path::new(state_dir);
+    let _lock = state_lock(dir).unwrap_or_else(|e| {
+        eprintln!("ERR khoá state: {e}");
+        std::process::exit(1);
+    });
+    let pubkey = pubkey_hex.to_ascii_lowercase();
+    let mut anchor = match load_anchor(dir) {
+        Ok(Some(anchor)) => anchor,
+        Ok(None) => {
+            eprintln!("ERR chưa ghim neo tin cậy");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("ERR {e}");
+            std::process::exit(1);
+        }
+    };
+    if !anchor.revoke(&pubkey) {
+        eprintln!(
+            "ERR không thu hồi được (khoá không có trong sổ, hoặc là khoá active cuối cùng — xoay sang khoá mới trước)"
+        );
+        std::process::exit(1);
+    }
+    if let Err(e) = save_anchor(dir, &anchor) {
+        eprintln!("ERR {e}");
+        std::process::exit(1);
+    }
+    println!("OK đã thu hồi khoá ký {}…", &pubkey[..16.min(pubkey.len())]);
 }
 
 /// Khoá độc quyền giao dịch state: áp/rollback đồng thời bị tuần tự hoá.
@@ -530,6 +883,9 @@ fn verified_bundle(
     edge: &str,
     pinned_pubkey_hex: &str,
 ) -> Result<SignedConfig, String> {
+    if lines.len() > 4101 || lines.iter().any(|l| l.len() > 512) {
+        return Err("gói cấu hình vượt trần số dòng/độ dài dòng".to_string());
+    }
     let Some(end_pos) = lines.iter().position(|l| l == "END") else {
         return Err("gói cấu hình thiếu END".to_string());
     };
@@ -606,7 +962,7 @@ fn health_check(cfg: &SignedConfig, wg_private_key_file: &str) -> bool {
     else {
         return false;
     };
-    let Ok(private_key) = std::fs::read_to_string(wg_private_key_file) else {
+    let Ok(private_key) = read_bounded_text(std::path::Path::new(wg_private_key_file), 4096) else {
         return false;
     };
     if !sdwan_core::valid_wireguard_public_key(private_key.trim()) {
@@ -624,11 +980,18 @@ fn health_check(cfg: &SignedConfig, wg_private_key_file: &str) -> bool {
 /// mốc thiếu/hỏng = từ chối, không reset về 0.
 fn read_highest(dir: &std::path::Path) -> Result<u64, String> {
     let highest_path = dir.join("highest.version");
-    match std::fs::read_to_string(&highest_path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "mốc phiên bản hỏng — từ chối áp (fail-closed)".to_string()),
+    match read_bounded_text(&highest_path, 64) {
+        Ok(text) => {
+            let raw = text.trim();
+            if raw.is_empty()
+                || !raw.bytes().all(|b| b.is_ascii_digit())
+                || (raw.len() > 1 && raw.starts_with('0'))
+            {
+                return Err("mốc phiên bản hỏng — từ chối áp (fail-closed)".to_string());
+            }
+            raw.parse::<u64>()
+                .map_err(|_| "mốc phiên bản hỏng — từ chối áp (fail-closed)".to_string())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if dir.join("current.bundle").exists() || dir.join("previous.bundle").exists() {
                 Err("thiếu mốc phiên bản nhưng đã có cấu hình — từ chối áp".to_string())
@@ -656,9 +1019,11 @@ fn apply_bundle(
         eprintln!("ERR {msg}");
         std::process::exit(1);
     };
-    let cfg = verified_bundle(lines, site, edge, pinned_pubkey_hex).unwrap_or_else(|e| fail(&e));
     let dir = std::path::Path::new(state_dir);
     let _lock = state_lock(dir).unwrap_or_else(|e| fail(&format!("khoá state: {e}")));
+    // Neo tin cậy bền: khoá ký gói mới phải đang active trong sổ neo.
+    check_anchor(dir, pinned_pubkey_hex, false).unwrap_or_else(|e| fail(&e));
+    let cfg = verified_bundle(lines, site, edge, pinned_pubkey_hex).unwrap_or_else(|e| fail(&e));
     // Recovery: pending dở dang từ lần crash trước bị gỡ, không commit.
     let pending_path = dir.join("pending.bundle");
     if pending_path.exists() {
@@ -701,7 +1066,7 @@ fn apply_bundle(
     }
     let current_path = dir.join("current.bundle");
     let previous_path = dir.join("previous.bundle");
-    match std::fs::read_to_string(&current_path) {
+    match read_bounded_text(&current_path, MAX_BUNDLE_BYTES) {
         Ok(old) => write_atomic(&previous_path, &old)
             .unwrap_or_else(|e| fail(&format!("lưu bản trước: {e}"))),
         Err(_) => {
@@ -735,6 +1100,11 @@ fn rollback(
             std::process::exit(1);
         }
     };
+    // Rollback chỉ kiểm bằng khoá active/superseded; khoá revoked bị chặn.
+    if let Err(e) = check_anchor(dir, pinned_pubkey_hex, true) {
+        eprintln!("ERR rollback bị từ chối: {e}");
+        std::process::exit(1);
+    }
     let pending_path = dir.join("pending.bundle");
     if pending_path.exists() {
         let _ = std::fs::remove_file(&pending_path);
@@ -747,7 +1117,7 @@ fn rollback(
         }
     };
     let previous_path = dir.join("previous.bundle");
-    let Ok(prev) = std::fs::read_to_string(&previous_path) else {
+    let Ok(prev) = read_bounded_text(&previous_path, MAX_BUNDLE_BYTES) else {
         eprintln!("ERR không có bản trước để rollback");
         std::process::exit(1);
     };
@@ -759,7 +1129,7 @@ fn rollback(
             std::process::exit(1);
         }
     };
-    let current_version = std::fs::read_to_string(dir.join("current.bundle"))
+    let current_version = read_bounded_text(&dir.join("current.bundle"), MAX_BUNDLE_BYTES)
         .ok()
         .and_then(|text| {
             text.lines()
@@ -842,10 +1212,17 @@ fn b64_encode(bytes: &[u8]) -> String {
 
 /// Suy khoá công khai overlay từ file khoá riêng (X25519 chuẩn).
 fn derive_public_key(private_key_file: &str) -> Option<String> {
-    let text = std::fs::read_to_string(private_key_file).ok()?;
+    tighten_key_file(private_key_file);
+    let text = read_bounded_text(std::path::Path::new(private_key_file), 4096).ok()?;
     let raw = b64_decode(text.trim())?;
-    let secret: [u8; 32] = raw.try_into().ok()?;
+    let mut secret: [u8; 32] = raw.try_into().ok()?;
+    // StaticSecret tự zeroize khi drop; bản sao mảng cũng bị xoá ngay.
     let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret));
+    for b in secret.iter_mut() {
+        // SAFETY: ghi volatile vào bộ nhớ của chính biến cục bộ này.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     Some(b64_encode(public.as_bytes()))
 }
 
@@ -855,7 +1232,7 @@ fn reconcile_highest(dir: &std::path::Path) -> Result<u64, String> {
     let recorded = read_highest(dir)?;
     let mut effective = recorded;
     for name in ["current.bundle", "previous.bundle"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+        if let Ok(text) = read_bounded_text(&dir.join(name), MAX_BUNDLE_BYTES) {
             if let Some(v) = text
                 .lines()
                 .find_map(|l| l.strip_prefix("version "))

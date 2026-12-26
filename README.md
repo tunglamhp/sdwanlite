@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.2.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.3.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.2.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.3.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -78,13 +78,20 @@ Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUR
 - **Khoá riêng ở lại thiết bị chi nhánh** — controller chỉ giữ khoá công khai.
 - **Cấu hình ký Ed25519, chống hạ cấp** — gói cấu hình sai chữ ký, sai người
   nhận hoặc phiên bản cũ phát lại đều bị từ chối, kể cả sau khi đã rollback.
-- **Console đăng nhập/phân quyền** — mật khẩu băm Argon2id, phiên đăng
-  nhập bằng cookie HttpOnly + SameSite=Strict, thao tác ghi cần CSRF token,
-  khoá tạm khi dò mật khẩu, audit log đăng nhập/quản trị. Admin đầu tiên tạo
-  bằng mã thiết lập một lần in ở console máy chủ, không có mật khẩu mặc
-  định. Console vẫn là HTTP trên localhost cho lab, chưa có TLS tích hợp:
-  muốn mở ra mạng phải đặt sau reverse proxy TLS, không mở thẳng ra
-  Internet. Xem [docs/SECURITY.md](docs/SECURITY.md).
+- **Console đăng nhập/phân quyền + TLS tích hợp** — mật khẩu băm
+  Argon2id, phiên đăng nhập bằng cookie HttpOnly + SameSite=Strict +
+  Secure mặc định khi TLS, thao tác ghi cần CSRF token, khoá tạm khi dò
+  mật khẩu, audit log đăng nhập/quản trị. Admin đầu tiên tạo bằng mã
+  thiết lập một lần in ở console máy chủ, không có mật khẩu mặc định.
+  Chứng chỉ console tự sinh kèm vân tay in ở máy chủ để so khớp khi
+  trình duyệt cảnh báo; HTTP rõ chỉ nghe loopback khi chọn rõ. Chứng
+  chỉ tự ký không đồng nghĩa an toàn khi mở thẳng ra Internet. Xem
+  [docs/SECURITY.md](docs/SECURITY.md).
+- **Xoay/thu hồi khoá ký cấu hình** — edge giữ sổ neo tin cậy bền, chỉ
+  nhận khoá mới qua tuyên bố do khoá cũ ký; khoá đã thu hồi bị từ chối
+  kể cả rollback. Khôi phục admin duy nhất qua truy cập file máy chủ
+  có audit. Bằng chứng lab: `scripts/lab-test.sh`,
+  `scripts/pentest-lab.sh`, [docs/PENTEST-LAB.md](docs/PENTEST-LAB.md).
 
 ## Dùng thử nhanh (lab)
 
@@ -98,9 +105,11 @@ cargo build --workspace
 # 2. Chạy controller (in vân tay chứng chỉ để ghim ở thiết bị chi nhánh)
 ./target/debug/sdwan-controller 127.0.0.1:51822 controller-registry.tsv
 
-# 3. Mở console lab ở terminal khác, rồi vào http://127.0.0.1:51823/
-#    Lần đầu chưa có tài khoản, console máy chủ in mã thiết lập một lần;
-#    nhập mã đó trên web để tạo tài khoản quản trị đầu tiên.
+# 3. Mở console lab ở terminal khác, rồi vào https://127.0.0.1:51823/
+#    Chứng chỉ tự ký: chỉ tiếp tục khi vân tay trong trình duyệt khớp
+#    dòng console-cert-sha256 in ở console máy chủ. Lần đầu chưa có tài
+#    khoản, console máy chủ in mã thiết lập một lần; nhập mã đó trên web
+#    để tạo tài khoản quản trị đầu tiên.
 ./target/debug/sdwan-controller console controller-registry.tsv 127.0.0.1:51823
 
 # 4. Kiểm chứng toàn bộ (9 bước: định dạng, clippy, test, quét secret,
@@ -114,9 +123,10 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.2.0):** đo và chọn đường chống dao động, controller
-   TLS/mTLS + mã một lần, cấu hình ký số + rollback, console đăng
-   nhập/phân quyền admin/chỉ xem + audit log.
+1. **Đã có trong lab (0.3.0):** đo và chọn đường chống dao động, controller
+   TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
+   console TLS tích hợp đăng nhập/phân quyền admin/chỉ xem + audit log,
+   pentest lab nội bộ theo Rules of Engagement.
 2. **Tiếp theo:** pilot một chi nhánh thật — chỉ khi được phê duyệt riêng,
    có kế hoạch rollback, áp overlay lên interface thật được chứng minh và
    kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện vẫn

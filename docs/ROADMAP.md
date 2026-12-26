@@ -29,8 +29,7 @@
       mật khẩu, audit log): test controller + lab-test console auth
       (chưa đăng nhập chặn API, viewer không ghi, thiếu CSRF bị chặn,
       hết hạn/đăng xuất, khoá brute-force, không lộ băm/token) + ảnh chụp
-      docs/screenshots/. TLS tích hợp chưa có: HTTP localhost lab, phơi
-      mạng cần reverse proxy TLS.
+      docs/screenshots/. TLS tích hợp ở Phase 2 an toàn dưới đây.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
 - BLOCK hiện tại: chỉ khi được phê duyệt riêng, có kế hoạch rollback, áp
@@ -67,11 +66,21 @@ bằng chứng đo được mới sang phase sau.
   đa 1.560.000 B, controller tối đa 1.665.000 B. Bằng chứng:
   docs/LAB-MEASUREMENTS.md (bảng trước/sau), `scripts/verify.sh` +
   `scripts/lab-test.sh` xanh, TLS/Argon2id/Ed25519 giữ nguyên.
-- Phase 2 — An toàn: console đăng nhập/phân quyền (đã có trong lab), cấu
-  hình ký số + rollback (đã có trong lab), TLS tích hợp cho console hoặc
-  hướng dẫn reverse proxy TLS chuẩn, pentest theo Rules of Engagement,
-  rà soát phụ thuộc/CVE định kỳ; nội dung ngoài phạm vi công khai không
-  nằm trong cây công khai, verify quét xác định kèm kiểm âm.
+- [x] Phase 2 — An toàn (lab, test + verify 9/9 + pentest lab): console
+  TLS tích hợp chứng chỉ tự sinh + vân tay ghim/so khớp, cookie Secure
+  mặc định khi TLS, HTTP chỉ loopback; đóng nợ QC (validate ngữ nghĩa
+  sổ khi nạp, mutex poison fail-closed, đổi danh tính bắt buộc mã mới
+  và không trùng khoá/vân tay, khoá identity/TLS 0600 từ lúc tạo,
+  zeroize khoá ký, verify_strict, trần gói cấu hình, tmp duy nhất);
+  xoay/thu hồi khoá ký + neo tin cậy bền trên edge có rollback, khôi
+  phục admin duy nhất qua file máy chủ có audit; SBOM từ Cargo.lock
+  (cargo audit chưa có công cụ trên máy lab, ghi rõ chưa rà CVE);
+  property/fuzz test đầu vào parse (sổ, gói cấu hình, HTTP, JSON);
+  pentest lab nội bộ theo Rules of Engagement docs/PENTEST-LAB.md +
+  scripts/pentest-lab.sh. Dung lượng release+strip edge
+  1.458.528 → 1.500.512 B, controller 1.553.768 → 1.600.344 B, vẫn
+  trong ngân sách 1.560.000/1.665.000 B. Pilot mạng thật vẫn BLOCK:
+  cần pentest độc lập, pháp lý dữ liệu, interface thật, duyệt riêng.
 - Phase 3 — Dễ dùng: console tiếng đời thường, trạng thái chi nhánh rõ
   ràng, cảnh báo chủ động, kiểm tra với người dùng thật và trình đọc màn
   hình; mọi màn hình qua sổ lệch UI và ảnh chụp thật.
