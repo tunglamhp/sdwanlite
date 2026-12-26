@@ -346,7 +346,7 @@ for _ in range(50):
         time.sleep(0.2)
 else:
     raise SystemExit("FAIL: console không khởi động")
-assert status == 200 and "DEMO" in html and "Đăng nhập" in html, "HTML thiếu DEMO/đăng nhập"
+assert status == 200 and "DỮ LIỆU MẪU" in html and "Đăng nhập" in html, "HTML thiếu nhãn mẫu/đăng nhập"
 # Vân tay chứng chỉ TLS thật phải khớp vân tay console máy chủ in ra (ghim).
 log_text = open(LOG, encoding="utf-8").read()
 m = re.search(r"console-cert-sha256 ([0-9a-f]{64})", log_text)

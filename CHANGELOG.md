@@ -49,6 +49,18 @@ Phase 2 an toàn, vẫn là bản lab, chưa pilot mạng thật.
   `scripts/pentest-lab.sh`, quyền chỉ đọc, không secret. Kết quả
   chạy thật xem ở tab Actions; không tuyên bố xanh trong tài liệu.
 
+- Phase 3 dễ dùng (2026-12-26, vẫn lab): console tiếng đời thường
+  (nhãn DỮ LIỆU MẪU, cảnh báo lab dễ hiểu, bỏ chữ kỹ thuật đứng
+  trước), trợ năng bàn phím/trình đọc màn hình (bỏ qua tới nội dung
+  chính, focus tiêu đề khi đổi màn, aria-live, aria-pressed,
+  aria-describedby, viền ô nhập tương phản ≥3:1), nút Cập nhật trạng
+  thái vào mục chi nhánh. Đo bước Tab: đăng nhập 2→1, cập nhật trạng
+  thái 2→1, tạo tài khoản 4→2; thời gian tự động hoá không đổi đáng
+  kể. Ảnh chụp lại 8 ảnh desktop/điện thoại sáng/tối, sổ lệch
+  docs/UI-LEDGER.md mục 18-24. Controller 1.606.016 B trong ngân
+  sách. Chưa kiểm: điện thoại thật, trình đọc màn hình thật, người
+  dùng thật; cảnh báo chủ động chưa có.
+
 Chưa có / chưa chứng minh: pentest độc lập ngoài đội, pháp lý dữ liệu,
 áp overlay/QoS lên interface thật, pilot mạng thật (vẫn BLOCK).
 

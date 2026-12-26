@@ -1,14 +1,14 @@
 # Sổ lệch UI — console lab
 
-Ảnh chụp lại ngày 2026-12-26 bằng Chromium headless (Chrome for Testing
-159.0.8154.6) từ console thật của controller: khởi động console với sổ đăng
-ký lab hai site (hub, branch-a), tạo admin bằng mã thiết lập một lần, tạo
-thêm tài khoản chỉ xem, đăng nhập bằng chính form trên giao diện rồi chụp.
-Ảnh lưu tại `docs/screenshots/` (8 ảnh, tổng 552026 byte sau khi
-nén bảng màu, đã vào repo cùng vòng tích hợp Phase 2 vào `main`
-2026-12-26): màn đăng nhập + bảng điều khiển sau đăng nhập, desktop
-1280px + điện thoại 390px, sáng + tối. Endpoint và phân quyền được kiểm riêng trong
-`scripts/lab-test.sh`.
+Ảnh chụp lại ngày 2026-12-26 (Phase 3 dễ dùng) bằng Chromium headless
+(Chrome for Testing, qua puppeteer-core) từ console thật của controller
+bản release: dựng lab hai site (hub, branch-a) bằng enroll thật, tạo
+admin bằng mã thiết lập một lần qua chính form giao diện, tạo thêm tài
+khoản chỉ xem, chụp bảng điều khiển rồi đăng xuất chụp màn đăng nhập.
+Ảnh lưu tại `docs/screenshots/` (8 ảnh, tổng 583588 byte sau khi nén
+bảng màu, đã vào repo): màn đăng nhập + bảng điều khiển sau đăng nhập,
+desktop 1280px + điện thoại 390px, sáng + tối. Endpoint và phân quyền
+được kiểm riêng trong `scripts/lab-test.sh`.
 
 | # | Điểm kiểm | Kết quả | Đã sửa |
 |---|---|---|---|
@@ -29,6 +29,15 @@ nén bảng màu, đã vào repo cùng vòng tích hợp Phase 2 vào `main`
 | 15 | Caption "Tài khoản hiện có" bị cắt nét chữ đầu (0.2.0) | Đã sửa, chụp lại kiểm chứng | `caption` thêm padding trái 2px |
 | 16 | Cột quyền bảng tài khoản quá rộng, badge trôi giữa cột (0.2.0) | Đã sửa, chụp lại: cột tên 55%, cột quyền cân đối | `table.users th:first-child{width:55%}` |
 | 17 | Header sau đăng nhập: tên người dùng + nhãn quyền + 3 nút | Desktop xếp hàng thứ hai căn phải, thẳng mép; điện thoại nút chia đều, "Tải lại trạng thái" xuống hai dòng nhưng cao bằng nhau | Chấp nhận: giữ nhãn rõ nghĩa thay vì rút ngắn |
+| 18 | Chữ kỹ thuật đứng trước (Phase 3) | Đã sửa: nhãn DEMO → DỮ LIỆU MẪU/MẪU, "chưa có site thật" → "chưa có chi nhánh thật", cảnh báo localhost/TLS/BLOCK viết lại tiếng đời thường (kỹ thuật trong ngoặc sau), footer ms/MOS → mili-giây/điểm thoại trên 5, "Tải lại" → "Cập nhật trạng thái", badge "lab preview" → "bản lab dùng thử" | console.html; test/lab-test cập nhật assertion theo chữ mới |
+| 19 | Focus rơi về BODY khi mở trang/sau đăng nhập (đo bằng Chromium) | Đã sửa, đo lại: focus tiêu đề màn (Đăng nhập / Chi nhánh của bạn); Tab tới ô đầu đăng nhập 2→1 | h2 tabindex=-1 + focus khi đổi màn |
+| 20 | Không mốc main, không liên kết bỏ qua, 0 vùng aria-live, nút sáng/tối thiếu aria-pressed, gợi ý trường chưa gắn aria-describedby | Đã sửa, đo lại: main + skip link + 1 vùng aria-live polite (đọc tóm tắt trạng thái), aria-pressed đồng bộ, 5 aria-describedby; thông báo thành công role=status thay role=alert | Kiểm xác định trong test controller |
+| 21 | Nút cập nhật trạng thái ở header, xa bàn phím sau khi focus tiêu đề | Đã sửa: nút vào mục Chi nhánh ngay dưới phần giới thiệu; Tab sau đăng nhập tới nút 2→1, tới ô tạo tài khoản 4→2 | Di chuyển nút, một hành động chính mỗi mục giữ nguyên |
+| 22 | Viền ô nhập/nút phụ tương phản thấp (sáng 1,50; tối 1,86 — dưới 3:1 cho thành phần giao diện) | Đã sửa: viền mạnh riêng cho ô nhập/nút phụ, sáng #6e869c đạt 3,78 trên nền trắng, tối #6b8299 đạt 4,14 trên nền thẻ; chữ vẫn AA như mục 5 | --border-strong |
+| 23 | Tiêu đề cột "Địa chỉ trong mạng riêng" lệch trái so với giá trị căn phải (xem ảnh desktop) | Đã sửa, chụp lại: tiêu đề cột căn phải cùng giá trị, số tabular | th.num cho cột địa chỉ |
+| 24 | Đo tác vụ chính trước/sau (Chromium + máy chủ giả lập API, trung vị 3 lần) | Bước Tab giảm như mục 19/21; thời gian tự động hoá không đổi đáng kể: đăng nhập gửi→trạng thái 370→417 ms, cập nhật 66→74 ms, tạo tài khoản 194→210 ms (nhiễu đo, không tuyên bố nhanh hơn); mục tiêu chạm <44px: 0 cả trước/sau; tràn ngang 390px: không | Không sửa luồng để ép số đẹp |
 
 Chưa kiểm: trình duyệt trên điện thoại thật, trình đọc màn hình thật, máy
-người dùng cuối. Ảnh Chromium headless không thay các kiểm tra đó.
+người dùng cuối, người dùng thật thao tác. Ảnh Chromium headless và đo
+tự động hoá không thay các kiểm tra đó; mắt người dùng cuối vẫn là cổng
+cuối cho hài hoà giao diện.

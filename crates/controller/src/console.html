@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SDWANLITE — Console lab</title>
+<title>SDWANLITE — Trang quản trị chi nhánh (bản lab)</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
   :root{
     --bg:#f4f6f8; --surface:#ffffff; --surface-2:#eef2f5;
     --text:#14202e; --muted:#44586a; --border:#c9d4de;
-    --accent:#0b5cad; --accent-text:#ffffff;
+    --accent:#0b5cad; --accent-text:#ffffff; --border-strong:#6e869c;
     --ok:#0e6b3a; --ok-bg:#e2f2e7;
     --warn-text:#5c3d00; --warn-bg:#fff0c9; --warn-border:#b97e06;
     --demo-text:#4a2d82; --demo-bg:#ece4fb;
@@ -21,7 +21,7 @@
     :root:not([data-theme="light"]){
       --bg:#0e141b; --surface:#16202b; --surface-2:#1d2a38;
       --text:#eef4f9; --muted:#b9c9d6; --border:#3a4c5e;
-      --accent:#2878ba; --accent-text:#ffffff;
+      --accent:#2878ba; --accent-text:#ffffff; --border-strong:#6b8299; --border-strong:#6b8299;
       --ok:#5fd598; --ok-bg:#123524;
       --warn-text:#ffd98a; --warn-bg:#3a2c07; --warn-border:#d9a441;
       --demo-text:#d6c2ff; --demo-bg:#2c1e52;
@@ -33,7 +33,7 @@
   :root[data-theme="dark"]{
     --bg:#0e141b; --surface:#16202b; --surface-2:#1d2a38;
     --text:#eef4f9; --muted:#b9c9d6; --border:#3a4c5e;
-    --accent:#2878ba; --accent-text:#ffffff;
+    --accent:#2878ba; --accent-text:#ffffff; --border-strong:#6b8299;
     --ok:#5fd598; --ok-bg:#123524;
     --warn-text:#ffd98a; --warn-bg:#3a2c07; --warn-border:#d9a441;
     --demo-text:#d6c2ff; --demo-bg:#2c1e52;
@@ -60,7 +60,7 @@
   .head-actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .user-chip{color:var(--muted);font-weight:600}
   button{min-height:44px;min-width:44px;padding:10px 18px;border-radius:12px;
-    border:1px solid var(--border);background:var(--surface);color:var(--text);
+    border:1px solid var(--border-strong);background:var(--surface);color:var(--text);
     font:inherit;font-weight:600;cursor:pointer}
   button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
   button.danger{color:var(--err-text);border-color:var(--err-border)}
@@ -108,11 +108,23 @@
   label{display:grid;gap:6px;font-weight:600}
   .hint{font-weight:400;color:var(--muted);font-size:14px}
   input,select{min-height:44px;padding:10px 12px;border-radius:12px;width:100%;
-    border:1px solid var(--border);background:var(--surface);color:var(--text);
+    border:1px solid var(--border-strong);background:var(--surface);color:var(--text);
     font:inherit}
   .form-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   .form-actions{display:flex;gap:8px;flex-wrap:wrap}
   [hidden]{display:none!important}
+  .skip{position:absolute;left:12px;top:-60px;z-index:10;background:var(--accent);
+    color:var(--accent-text);padding:12px 18px;border-radius:0 0 12px 12px;
+    font-weight:700;text-decoration:none}
+  .skip:focus{top:0}
+  .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;
+    clip:rect(0 0 0 0);white-space:nowrap}
+  h2:focus{outline:none}
+  @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+  @media (forced-colors:active){
+    button,input,select,.card,table{border:1px solid ButtonText}
+    .badge{border:1px solid ButtonText}
+  }
   footer{margin-top:40px;color:var(--muted);font-size:14px;
     border-top:1px solid var(--border);padding-top:16px}
   @media (max-width:560px){
@@ -131,38 +143,42 @@
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Bỏ qua tới nội dung chính</a>
 <div class="wrap">
   <header>
     <div class="brand">
       <img class="logo-light" src="/logo.svg" alt="Logo SDWANLITE" width="48" height="48">
       <img class="logo-dark" src="/logo-dark.svg" alt="" width="48" height="48">
       <div>
-        <h1>SDWANLITE <span class="badge lab" id="version-badge">lab preview</span></h1>
+        <h1>SDWANLITE <span class="badge lab" id="version-badge">bản lab dùng thử</span></h1>
         <p class="sub">Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.</p>
       </div>
     </div>
     <div class="head-actions">
       <span class="user-chip" id="user-chip" hidden></span>
-      <button type="button" id="theme-toggle" aria-label="Chuyển sáng / tối">Sáng / Tối</button>
-      <button type="button" class="primary" id="refresh" hidden>Tải lại trạng thái</button>
+      <button type="button" id="theme-toggle" aria-pressed="false" aria-label="Giao diện tối">Sáng / Tối</button>
       <button type="button" id="logout" hidden>Đăng xuất</button>
     </div>
   </header>
 
+  <main id="main">
   <div class="notice" role="note">
-    <p><strong>Console lab, có đăng nhập.</strong> Kết nối trên máy này
-    (localhost) chưa được mã hoá; muốn mở ra mạng phải đặt console sau lớp
-    mã hoá TLS. Pilot chi nhánh thật vẫn đang bị chặn (BLOCK) chờ phê duyệt riêng.</p>
+    <p><strong>Đây là bản dùng thử trong phòng lab, chưa dùng cho chi
+    nhánh thật.</strong> Trang này đang mở trên chính máy chủ nên kết nối
+    chưa được mã hoá; muốn cho máy khác vào xem phải bật lớp mã hoá
+    (TLS) và so khớp vân tay chứng chỉ in ở màn hình máy chủ. Dùng thử
+    trên chi nhánh thật vẫn đang bị chặn, chờ phê duyệt riêng.</p>
   </div>
 
   <div id="alert" class="alert" role="alert" hidden></div>
+  <p class="visually-hidden" id="live-status" aria-live="polite"></p>
 
   <!-- Màn thiết lập đầu tiên -->
   <div class="auth-box" id="setup-view" hidden>
     <div class="card">
-      <h2>Tạo tài khoản quản trị đầu tiên</h2>
+      <h2 id="setup-h" tabindex="-1">Tạo tài khoản quản trị đầu tiên</h2>
       <p class="lead">Hệ thống chưa có tài khoản nào. Nhập mã thiết lập một lần
-        được in ở console máy chủ khi khởi động, rồi chọn tên đăng nhập và
+        được in ở màn hình máy chủ khi khởi động, rồi chọn tên đăng nhập và
         mật khẩu cho quản trị viên đầu tiên.</p>
       <form id="setup-form">
         <label>Mã thiết lập
@@ -171,13 +187,13 @@
         </label>
         <label>Tên đăng nhập
           <input name="username" autocomplete="username" required
-            minlength="3" maxlength="32">
-          <span class="hint">3-32 ký tự chữ, số hoặc dấu . _ -</span>
+            minlength="3" maxlength="32" aria-describedby="setup-username-hint">
+          <span class="hint" id="setup-username-hint">3-32 ký tự chữ, số hoặc dấu . _ -</span>
         </label>
         <label>Mật khẩu
           <input name="password" type="password" autocomplete="new-password"
-            required minlength="10" maxlength="128">
-          <span class="hint">Ít nhất 10 ký tự. Mật khẩu dài dễ nhớ tốt hơn mật khẩu ngắn khó nhớ.</span>
+            required minlength="10" maxlength="128" aria-describedby="setup-password-hint">
+          <span class="hint" id="setup-password-hint">Ít nhất 10 ký tự. Mật khẩu dài dễ nhớ tốt hơn mật khẩu ngắn khó nhớ.</span>
         </label>
         <button type="submit" class="primary">Tạo tài khoản quản trị</button>
       </form>
@@ -187,7 +203,7 @@
   <!-- Màn đăng nhập -->
   <div class="auth-box" id="login-view" hidden>
     <div class="card">
-      <h2>Đăng nhập</h2>
+      <h2 id="login-h" tabindex="-1">Đăng nhập</h2>
       <p class="lead">Đăng nhập để xem trạng thái chi nhánh. Tài khoản chỉ xem
         không thay đổi được gì; quản trị viên quản lý tài khoản tại đây.</p>
       <form id="login-form">
@@ -205,35 +221,36 @@
   <!-- Bảng điều khiển sau đăng nhập -->
   <div id="dashboard" hidden>
     <section aria-labelledby="real-h">
-      <h2 id="real-h">Chi nhánh của bạn</h2>
-      <p class="lead">Trạng thái thật đọc từ sổ đăng ký của controller.
-        Số liệu kỹ thuật nằm ở cột phải, sau phần dễ hiểu.</p>
+      <h2 id="real-h" tabindex="-1">Chi nhánh của bạn</h2>
+      <p class="lead">Các chi nhánh đã đăng ký thật với hệ thống. Phần dễ
+        hiểu ở trước, số kỹ thuật ở cột sau.</p>
+      <p style="margin:0 0 16px"><button type="button" class="primary" id="refresh">Cập nhật trạng thái</button></p>
       <div id="real-body">
-        <div class="empty"><strong>Đang tải…</strong>Đọc trạng thái từ controller.</div>
+        <div class="empty"><strong>Đang tải…</strong>Đang đọc trạng thái chi nhánh.</div>
       </div>
     </section>
 
     <section aria-labelledby="demo-h">
-      <h2 id="demo-h">Xem trước giao diện <span class="badge demo">DEMO</span></h2>
-      <p class="lead">Dữ liệu mẫu cố định để xem cách console trình bày khi đã có
-        chi nhánh. Đây là <strong>DEMO</strong>, không phải số đo trực tiếp và
-        không tự cập nhật.</p>
+      <h2 id="demo-h">Xem trước giao diện <span class="badge demo">DỮ LIỆU MẪU</span></h2>
+      <p class="lead">Số mẫu cố định để xem trang này sẽ trông thế nào khi đã
+        có chi nhánh. Đây là <strong>dữ liệu mẫu</strong>, không phải số đo
+        trực tiếp và không tự cập nhật.</p>
 
       <div class="grid">
         <div class="card">
-          <h3>Trụ sở chính <span class="badge demo">DEMO</span></h3>
+          <h3>Trụ sở chính <span class="badge demo">MẪU</span></h3>
           <p><span class="badge ok">Thông suốt</span></p>
           <p>Đang đi đường chính. Thoại và phần mềm nghiệp vụ ổn định.</p>
           <p class="num">Độ trễ 18 ms · mất gói 0,0%</p>
         </div>
         <div class="card">
-          <h3>Chi nhánh A <span class="badge demo">DEMO</span></h3>
+          <h3>Chi nhánh A <span class="badge demo">MẪU</span></h3>
           <p><span class="badge ok">Đã chuyển đường dự phòng</span></p>
           <p>Đường chính suy thoái, hệ thống tự chuyển sang đường dự phòng.</p>
           <p class="num">Độ trễ 42 ms · mất gói 0,2%</p>
         </div>
         <div class="card">
-          <h3>Chi nhánh B <span class="badge demo">DEMO</span></h3>
+          <h3>Chi nhánh B <span class="badge demo">MẪU</span></h3>
           <p><span class="badge ok">Thông suốt</span></p>
           <p>Đang đi đường chính, đường dự phòng sẵn sàng.</p>
           <p class="num">Độ trễ 25 ms · mất gói 0,0%</p>
@@ -242,7 +259,7 @@
 
       <div class="table-scroll" style="margin-top:16px">
         <table>
-          <caption>Ứng dụng đang được ưu tiên thế nào <span class="badge demo">DEMO</span></caption>
+          <caption>Ứng dụng nào được ưu tiên trước <span class="badge demo">MẪU</span></caption>
           <thead>
             <tr><th scope="col">Ứng dụng</th><th scope="col">Trải nghiệm</th>
                 <th scope="col" class="num">Độ trễ (ms)</th>
@@ -276,8 +293,8 @@
             </label>
             <label>Mật khẩu ban đầu
               <input name="password" type="password" autocomplete="new-password"
-                required minlength="10" maxlength="128">
-              <span class="hint">Ít nhất 10 ký tự; người dùng nên đổi sau lần đăng nhập đầu.</span>
+                required minlength="10" maxlength="128" aria-describedby="create-password-hint">
+              <span class="hint" id="create-password-hint">Ít nhất 10 ký tự; người dùng nên đổi sau lần đăng nhập đầu.</span>
             </label>
             <label>Quyền
               <select name="role">
@@ -306,8 +323,8 @@
             </div>
             <label>Mật khẩu mới (khi đặt lại)
               <input name="new_password" type="password" autocomplete="new-password"
-                minlength="10" maxlength="128">
-              <span class="hint">Đặt lại mật khẩu sẽ đăng xuất tài khoản đó ở mọi nơi.</span>
+                minlength="10" maxlength="128" aria-describedby="reset-password-hint">
+              <span class="hint" id="reset-password-hint">Đặt lại mật khẩu sẽ đăng xuất tài khoản đó ở mọi nơi.</span>
             </label>
             <div class="form-actions">
               <button type="button" id="reset-password">Đặt lại mật khẩu</button>
@@ -330,8 +347,8 @@
           </label>
           <label>Mật khẩu mới
             <input name="new_password" type="password" autocomplete="new-password"
-              required minlength="10" maxlength="128">
-            <span class="hint">Ít nhất 10 ký tự.</span>
+              required minlength="10" maxlength="128" aria-describedby="password-hint">
+            <span class="hint" id="password-hint">Ít nhất 10 ký tự.</span>
           </label>
           <button type="submit" class="primary">Đổi mật khẩu</button>
         </form>
@@ -339,11 +356,14 @@
     </section>
   </div>
 
+  </main>
   <footer>
-    <p>SDWANLITE <span id="version-footer">lab preview</span>. Số đo trong lab: chuyển đường khi một
-      đường chết hẳn 314 ms, khi suy thoái 540 ms (trung vị); điểm chất lượng
-      thoại ước lượng (MOS) 4,38 khi ưu tiên thoại dưới tải nặng. Đây là số đo
-      lab, chưa phải cam kết trên mạng thật.</p>
+    <p>SDWANLITE <span id="version-footer">bản lab dùng thử</span>. Số đo
+      trong phòng lab: khi một đường truyền chết hẳn, hệ thống chuyển sang
+      đường còn lại trong khoảng 314 mili-giây; khi đường suy thoái, khoảng
+      540 mili-giây (số trung vị). Lúc mạng bận, ưu tiên thoại giúp điểm
+      chất lượng cuộc gọi ước lượng đạt 4,38 trên 5. Đây là số đo lab,
+      chưa phải cam kết trên mạng thật.</p>
   </footer>
 </div>
 <script>
@@ -353,12 +373,22 @@
   var params=new URLSearchParams(location.search);
   var wanted=params.get("theme");
   if(wanted==="dark"||wanted==="light"){root.setAttribute("data-theme",wanted);}
+  function syncThemeToggle(){
+    var dark=root.getAttribute("data-theme")==="dark"||
+      (!root.getAttribute("data-theme")&&
+       window.matchMedia("(prefers-color-scheme: dark)").matches);
+    var btn=document.getElementById("theme-toggle");
+    btn.setAttribute("aria-pressed",dark?"true":"false");
+    btn.setAttribute("aria-label",dark?"Giao diện sáng":"Giao diện tối");
+  }
   document.getElementById("theme-toggle").addEventListener("click",function(){
     var dark=root.getAttribute("data-theme")==="dark"||
       (!root.getAttribute("data-theme")&&
        window.matchMedia("(prefers-color-scheme: dark)").matches);
     root.setAttribute("data-theme",dark?"light":"dark");
+    syncThemeToggle();
   });
+  syncThemeToggle();
 
   var me=null;
   var csrfValue="";
@@ -372,13 +402,17 @@
     var box=document.getElementById("alert");
     box.textContent=message;
     box.className=ok?"alert ok":"alert";
+    box.setAttribute("role",ok?"status":"alert");
     box.hidden=false;
+  }
+  function announce(message){
+    document.getElementById("live-status").textContent=message;
   }
   function clearAlert(){document.getElementById("alert").hidden=true;}
   function setVersion(version){
     if(!version){return;}
-    document.getElementById("version-badge").textContent=version+" \u00b7 lab preview";
-    document.getElementById("version-footer").textContent=version+" \u2014 lab preview";
+    document.getElementById("version-badge").textContent=version+" \u00b7 bản lab dùng thử";
+    document.getElementById("version-footer").textContent=version+" \u2014 bản lab dùng thử";
   }
   function roleLabel(role){return role==="admin"?"Quản trị":"Chỉ xem";}
 
@@ -423,6 +457,9 @@
     }
     document.getElementById("admin-section").hidden=
       !(loggedIn&&me&&me.role==="admin");
+    var headingId=view==="setup"?"setup-h":view==="login"?"login-h":"real-h";
+    var heading=document.getElementById(headingId);
+    if(heading){heading.focus();}
   }
 
   function renderStatus(data){
@@ -432,11 +469,12 @@
     var edges=(data&&data.edges)||[];
     if(!edges.length){
       var empty=el("div");empty.className="empty";
-      empty.appendChild(el("strong","Chưa có site thật nào"));
+      empty.appendChild(el("strong","Chưa có chi nhánh thật nào"));
       empty.appendChild(el("span",
-        "Chưa có chi nhánh thật đăng ký với controller này. " +
-        "Phần DEMO bên dưới chỉ là dữ liệu mẫu để xem trước giao diện."));
+        "Chưa chi nhánh nào đăng ký với hệ thống này. " +
+        "Phần dữ liệu mẫu bên dưới chỉ để xem trước giao diện."));
       body.appendChild(empty);
+      announce("Chưa có chi nhánh thật nào đã đăng ký.");
       return;
     }
     var sites={};
@@ -459,8 +497,9 @@
     var table=el("table");
     table.appendChild(el("caption","Chi nhánh và thiết bị đã đăng ký"));
     var thead=el("thead");var hrow=el("tr");
-    ["Chi nhánh","Thiết bị","Địa chỉ trong mạng riêng"].forEach(function(h){
-      var th=el("th",h);th.scope="col";hrow.appendChild(th);
+    ["Chi nhánh","Thiết bị","Địa chỉ trong mạng riêng"].forEach(function(h,i){
+      var th=el("th",h);th.scope="col";if(i===2){th.className="num";}
+      hrow.appendChild(th);
     });
     thead.appendChild(hrow);table.appendChild(thead);
     var tbody=el("tbody");
@@ -474,6 +513,8 @@
     });
     table.appendChild(tbody);scroll.appendChild(table);
     body.appendChild(scroll);
+    announce("Đã cập nhật trạng thái: "+Object.keys(sites).length+
+      " chi nhánh, "+edges.length+" thiết bị.");
   }
 
   function loadStatus(){
@@ -482,10 +523,10 @@
       var body=document.getElementById("real-body");
       body.textContent="";
       var empty=el("div");empty.className="empty";
-      empty.appendChild(el("strong","Chưa đọc được trạng thái thật"));
+      empty.appendChild(el("strong","Chưa đọc được trạng thái"));
       empty.appendChild(el("span",
-        "Console chưa nối được tới controller, nên không hiển thị số liệu nào " +
-        "thay thế. Phần DEMO bên dưới vẫn chỉ là dữ liệu mẫu."));
+        "Trang này chưa nối được tới bộ điều phối trung tâm, nên không hiển thị số liệu nào " +
+        "thay thế. Phần dữ liệu mẫu bên dưới vẫn chỉ là số mẫu."));
       body.appendChild(empty);
     });
   }
@@ -562,7 +603,7 @@
       if(err.status===401){show("login");}
       else{
         show("login");
-        showAlert("Chưa nối được tới console. Vui lòng thử tải lại trang.");
+        showAlert("Chưa nối được tới máy chủ. Vui lòng thử tải lại trang.");
       }
     });
   }
