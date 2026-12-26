@@ -831,57 +831,142 @@ fn console_route(
     }
 }
 
-fn handle_console(mut stream: TcpStream, store_path: &str) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    // Trần cứng: dòng request + header tổng cộng không quá 8 KiB.
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    });
-    let mut budget: usize = 8192;
-    let mut read_line = |reader: &mut BufReader<TcpStream>| -> Option<String> {
-        let line = read_bounded_line(reader, budget.min(2048)).ok()??;
-        budget = budget.saturating_sub(line.len());
-        Some(line)
+/// Host có thuộc loopback không: `127.0.0.1`, `localhost` (không phân biệt
+/// hoa/thường) hoặc `[::1]`, có hoặc không kèm cổng hợp lệ. Mọi dạng khác
+/// (kể cả thiếu Host, userinfo, cổng hỏng) đều không thuộc loopback.
+fn host_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.trim();
+    if host.is_empty() || host.contains('@') || host.contains(char::is_whitespace) {
+        return false;
+    }
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        // Dạng IPv6 trong ngoặc vuông: [::1] hoặc [::1]:cổng.
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (addr, port)
+    } else if let Some((name, p)) = host.rsplit_once(':') {
+        if name.contains(':') {
+            return false; // IPv6 không ngoặc vuông không phải Host hợp lệ.
+        }
+        (name, Some(p))
+    } else {
+        (host, None)
     };
-    let Some(request_line) = read_line(&mut reader) else {
-        return;
-    };
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
-        return;
-    };
-    let (method, path) = (method.to_string(), path.to_string());
-    // Đọc bỏ header tới dòng trống, vẫn trong trần kích thước.
-    for _ in 0..32 {
-        match read_line(&mut reader) {
-            Some(line) if line == "\r\n" || line == "\n" => break,
-            Some(_) => continue,
-            None => return,
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port
+                .parse::<u32>()
+                .map(|p| p == 0 || p > 65535)
+                .unwrap_or(true)
+        {
+            return false;
         }
     }
-    // Sổ đọc tươi mỗi request; chưa có file = chưa có site thật, lỗi khác
-    // thì trả 500 thay vì giả lập dữ liệu.
-    let store_text = match std::fs::read_to_string(store_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            let body = b"{\"error\":\"registry-unreadable\"}";
-            let _ = write!(
-                stream,
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(body);
-            return;
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+struct ConsoleHead {
+    method: String,
+    path: String,
+    host: Option<String>,
+}
+
+/// Đọc phần đầu request console với deadline TỔNG (không phải timeout cho
+/// từng lần đọc): trước mỗi lần đọc, timeout của socket được đặt lại bằng
+/// thời gian còn lại tới deadline, nên client nhỏ giọt (slowloris) vẫn bị
+/// cắt đúng hạn. Trần: tổng 8 KiB, tối đa 32 dòng header (quá -> 431),
+/// quá deadline -> 408, hỏng định dạng -> 400. Trả Ok(None) nếu client đóng
+/// kết nối trước khi gửi byte nào.
+fn read_console_head<R: Read>(
+    reader: &mut R,
+    deadline: std::time::Instant,
+    set_timeout: &mut dyn FnMut(std::time::Duration),
+) -> Result<Option<ConsoleHead>, u16> {
+    let mut buf: Vec<u8> = Vec::new();
+    let head_len = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            break pos + 2;
+        }
+        if buf.len() > 8192 {
+            return Err(431);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(408);
+        }
+        set_timeout(remaining);
+        let mut chunk = [0u8; 1024];
+        let want = chunk.len().min(8193 - buf.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return if buf.is_empty() { Ok(None) } else { Err(400) },
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(408)
+            }
+            Err(_) => return Err(400),
         }
     };
-    let (status, content_type, body) = console_route(&method, &path, store_text.as_deref());
+    if head_len > 8192 {
+        return Err(431);
+    }
+    let text = std::str::from_utf8(&buf[..head_len]).map_err(|_| 400u16)?;
+    let mut lines = text.lines();
+    let request_line = lines.next().ok_or(400u16)?;
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return Err(400);
+    };
+    let (method, path) = (method.to_string(), path.to_string());
+    let mut host: Option<String> = None;
+    let mut header_count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        if header_count > 32 {
+            return Err(431);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(400);
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(400); // Host trùng: mơ hồ, từ chối.
+            }
+            host = Some(value.trim().to_string());
+        }
+    }
+    Ok(Some(ConsoleHead { method, path, host }))
+}
+
+/// Mọi phản hồi console — kể cả lỗi 403/408/431/500 — đều đi qua đây để
+/// luôn đủ header bảo mật như đường chính.
+fn write_console_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
     let _ = write!(
@@ -895,13 +980,72 @@ fn handle_console(mut stream: TcpStream, store_path: &str) {
          Connection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(&body);
+    let _ = stream.write_all(body);
+}
+
+fn handle_console(mut stream: TcpStream, store_path: &str, bind_loopback: bool) {
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    // Deadline tổng 5 giây cho toàn bộ việc đọc phần đầu request.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    };
+    let timeout_handle = match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    };
+    let mut set_timeout = |remaining: std::time::Duration| {
+        let _ = timeout_handle.set_read_timeout(Some(remaining));
+    };
+    let head = match read_console_head(&mut reader, deadline, &mut set_timeout) {
+        Ok(Some(head)) => head,
+        Ok(None) => return,
+        Err(status) => {
+            let body: &[u8] = match status {
+                408 => b"request timeout\n",
+                431 => b"request header too large\n",
+                _ => b"bad request\n",
+            };
+            write_console_response(&mut stream, status, "text/plain; charset=utf-8", body);
+            return;
+        }
+    };
+    // Nghe loopback thì Host phải thuộc loopback (chống DNS rebinding);
+    // Host lạ hoặc thiếu -> 403.
+    if bind_loopback && !host_is_loopback(head.host.as_deref()) {
+        write_console_response(
+            &mut stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"host khong thuoc loopback\n",
+        );
+        return;
+    }
+    // Sổ đọc tươi mỗi request; chưa có file = chưa có site thật, lỗi khác
+    // thì trả 500 (đủ header bảo mật như đường chính) thay vì giả lập dữ liệu.
+    let store_text = match std::fs::read_to_string(store_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            write_console_response(
+                &mut stream,
+                500,
+                "application/json",
+                b"{\"error\":\"registry-unreadable\"}",
+            );
+            return;
+        }
+    };
+    let (status, content_type, body) =
+        console_route(&head.method, &head.path, store_text.as_deref());
+    write_console_response(&mut stream, status, content_type, &body);
 }
 
 fn run_console(store: &str, addr: &str) {
     let listener = TcpListener::bind(addr).expect("bind console");
-    let loopback = addr
-        .parse::<std::net::SocketAddr>()
+    let loopback = listener
+        .local_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
     println!(
@@ -925,7 +1069,7 @@ fn run_console(store: &str, addr: &str) {
                 let active_done = Arc::clone(&active);
                 let store = store.to_string();
                 std::thread::spawn(move || {
-                    handle_console(tcp, &store);
+                    handle_console(tcp, &store, loopback);
                     active_done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 });
             }
@@ -1094,6 +1238,89 @@ mod tests {
         assert_eq!(status, 404);
         let (status, _, _) = console_route("GET", "/api/status?x=1", None);
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn console_host_must_be_loopback() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:51823",
+            "localhost",
+            "LOCALHOST:51823",
+            "[::1]",
+            "[::1]:51823",
+        ] {
+            assert!(host_is_loopback(Some(ok)), "{ok} phải được nhận");
+        }
+        for bad in [
+            "example.com",
+            "example.com:51823",
+            "127.0.0.1.evil.example",
+            "192.168.1.10:51823",
+            "0.0.0.0",
+            "[::2]:51823",
+            "::1",
+            "localhost:0",
+            "localhost:99999",
+            "localhost:abc",
+            "user@localhost",
+            "",
+        ] {
+            assert!(!host_is_loopback(Some(bad)), "{bad} phải bị từ chối");
+        }
+        assert!(!host_is_loopback(None), "thiếu Host phải bị từ chối");
+    }
+
+    #[test]
+    fn console_head_rejects_more_than_32_headers() {
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for i in 0..32 {
+            req.push_str(&format!("X-Test-{i}: 1\r\n"));
+        }
+        req.push_str("\r\n");
+        // Host + 32 header phụ = 33 dòng header -> 431, không xử lý tiếp.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut set_timeout = |_| {};
+        let err = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
+            .err()
+            .expect("33 header phải bị từ chối");
+        assert_eq!(err, 431);
+        // Đúng 32 dòng header thì qua.
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: localhost:51823\r\n");
+        for i in 0..31 {
+            req.push_str(&format!("X-Test-{i}: 1\r\n"));
+        }
+        req.push_str("\r\n");
+        let head = read_console_head(&mut req.as_bytes(), deadline, &mut set_timeout)
+            .unwrap()
+            .expect("32 header phải qua");
+        assert_eq!(head.host.as_deref(), Some("localhost:51823"));
+    }
+
+    #[test]
+    fn console_head_total_deadline_cuts_slowloris() {
+        // Deadline đã hết trước khi đọc: từ chối 408 ngay, không đọc tiếp,
+        // dù dữ liệu đang chờ sẵn (deadline là tổng, không theo từng lần đọc).
+        let req = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut timeouts = Vec::new();
+        let mut set_timeout = |remaining: std::time::Duration| timeouts.push(remaining);
+        let err = read_console_head(&mut &req[..], deadline, &mut set_timeout)
+            .err()
+            .expect("quá deadline tổng phải bị từ chối");
+        assert_eq!(err, 408);
+        // Còn hạn: timeout đặt cho socket không vượt quá thời gian còn lại.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let head = read_console_head(&mut &req[..], deadline, &mut set_timeout)
+            .unwrap()
+            .expect("trong hạn phải qua");
+        assert_eq!(head.method, "GET");
+        assert!(
+            timeouts
+                .iter()
+                .all(|t| *t <= std::time::Duration::from_millis(200)),
+            "timeout socket vượt deadline tổng: {timeouts:?}"
+        );
     }
 
     #[test]

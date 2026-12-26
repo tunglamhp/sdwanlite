@@ -23,8 +23,10 @@ và dễ sai, một cấu hình sai có thể làm cả chi nhánh mất liên l
 
 ## sdwanlite giải quyết thế nào
 
-sdwanlite nối các chi nhánh thành một mạng riêng mã hoá, đo chất lượng từng
-đường truyền liên tục và tự chọn đường tốt nhất cho từng loại lưu lượng:
+Mục tiêu vận hành của sdwanlite là nối các chi nhánh thành một mạng riêng
+mã hoá, đo chất lượng từng đường truyền liên tục và tự chọn đường tốt nhất
+cho từng loại lưu lượng (phần đã chứng minh trong lab và phần chưa chứng
+minh được ghi rõ ở từng mục dưới đây):
 
 - **Thoại** được ưu tiên cao nhất để nghe rõ, không bị lưu lượng thường chen.
 - **Phần mềm nghiệp vụ** đi đường ổn định, ưu tiên thứ hai.
@@ -58,9 +60,10 @@ phần đời thường.
 - **Cấu hình ký số + tự rollback** — cấu hình phát xuống chi nhánh được ký
   số; nếu kiểm tra sức khoẻ sau khi áp thất bại, thiết bị tự quay về bản
   cấu hình trước.
-- **Console chỉ đọc** — trạng thái chi nhánh/đường/ứng dụng bằng tiếng đời
-  thường trước, kỹ thuật sau; dữ liệu mẫu luôn gắn nhãn DEMO, chưa có site
-  thật thì ghi rõ chưa có, không giả lập số liệu trực tiếp.
+- **Console chỉ đọc** — trạng thái chi nhánh/thiết bị thật bằng tiếng đời
+  thường trước, kỹ thuật sau; đường/ứng dụng là DEMO xem trước (dữ liệu mẫu
+  tĩnh, luôn gắn nhãn DEMO), chưa có site thật thì ghi rõ chưa có, không giả
+  lập số liệu trực tiếp.
 
 Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUREMENTS.md).
 
@@ -101,15 +104,21 @@ bash scripts/verify.sh
 kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cuối của
 `verify.sh`). Logo và ý nghĩa của nó: [assets/README.md](assets/README.md).
 
-## Hai tầng sản phẩm
+## Hai tầng sản phẩm (mục tiêu, chưa phát hành)
 
-| | Free (tự host) | Commercial |
+Bảng dưới đây là **mục tiêu phân tầng, chưa phải tính năng đã có để dùng
+thật**: bản 0.1.0 hiện chỉ là lab preview, chưa pilot mạng chi nhánh thật,
+chưa có gói Free/Commercial phát hành. Tính năng chỉ được coi là đã có khi
+lộ trình đánh dấu kèm bằng chứng test/lab.
+
+| | Free (tự host) — mục tiêu | Commercial — mục tiêu, chưa có |
 |---|---|---|
-| Đối tượng | Doanh nghiệp nhỏ dùng thật | Mở rộng đa tổ chức, nhiều chi nhánh |
-| Nội dung | Controller tự host, overlay mã hoá, tự chuyển đường, ưu tiên thoại/nghiệp vụ, giám sát cơ bản, cập nhật bảo mật | Quản trị đa tổ chức, báo cáo SLA, tự động hoá sâu, tính năng nâng cao, hỗ trợ |
+| Đối tượng (mục tiêu) | Doanh nghiệp nhỏ dùng thật sau pilot đạt | Mở rộng đa tổ chức, nhiều chi nhánh |
+| Nội dung (mục tiêu; phần chưa chứng minh ghi ở trên) | Controller tự host, overlay mã hoá, tự chuyển đường, ưu tiên thoại/nghiệp vụ, giám sát cơ bản, cập nhật bảo mật | Quản trị đa tổ chức, báo cáo SLA, tự động hoá sâu, tính năng nâng cao, hỗ trợ — chưa triển khai |
 
-An toàn cơ bản không bị khoá sau bản trả phí: cập nhật bảo mật cho cả hai
-tầng. Chi tiết và phần chưa chốt: [docs/PRODUCT-TIERS.md](docs/PRODUCT-TIERS.md).
+An toàn cơ bản không bị khoá sau bản trả phí (nguyên tắc mục tiêu): cập nhật
+bảo mật cho cả hai tầng. Chi tiết và phần chưa chốt:
+[docs/PRODUCT-TIERS.md](docs/PRODUCT-TIERS.md).
 
 ## Lộ trình ngắn
 
