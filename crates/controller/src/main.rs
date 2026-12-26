@@ -10,7 +10,7 @@
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
 //! - `PING` -> `PONG`
 //!
-//! Sổ đăng ký và mã chờ lưu ở file TSV cạnh nhau; chứng chỉ/khoá TLS ở
+//! Sổ đăng ký và mã chờ lưu chung một file TSV, một lần rename nguyên tử; chứng chỉ/khoá TLS ở
 //! `<store>.cert.der` / `<store>.key.der` (khoá riêng đặt quyền 0600).
 
 use std::collections::BTreeMap;
@@ -171,11 +171,17 @@ impl Registry {
             file.sync_all()?;
         }
         std::fs::rename(&tmp, &self.store_path)?;
-        if let Some(parent) = std::path::Path::new(&self.store_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.store_path, std::fs::Permissions::from_mode(0o600));
         }
+        let parent = std::path::Path::new(&self.store_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
 

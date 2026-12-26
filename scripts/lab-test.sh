@@ -38,4 +38,19 @@ if $EDGE wg-config 127.0.0.1:51822 "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/fake.ce
   echo "FAIL: giả mạo PEERS không bị chặn" >&2
   exit 1
 fi
+# Khởi động lại controller: sổ bền, mã chờ còn dùng được, enroll đồng thời.
+CODE3="$(./target/debug/sdwan-controller issue-code "$STORE" branch-b edge-3)"
+CODE4="$(./target/debug/sdwan-controller issue-code "$STORE" branch-c edge-4)"
+kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+./target/debug/sdwan-controller 127.0.0.1:51822 "$STORE" >"$TMP/ctrl2.log" 2>&1 &
+CTRL_PID=$!
+sleep 1
+SDWAN_ENROLL_CODE="$CODE3" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-b edge-3 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= "$TMP/b.cert" "$TMP/b.key" >"$TMP/o3" &
+P3=$!
+SDWAN_ENROLL_CODE="$CODE4" $EDGE enroll 127.0.0.1:51822 "$PIN" branch-c edge-4 DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD= "$TMP/c.cert" "$TMP/c.key" >"$TMP/o4" &
+P4=$!
+wait $P3; wait $P4
+grep -q '^OK 10.77.0.' "$TMP/o3"
+grep -q '^OK 10.77.0.' "$TMP/o4"
+test "$(cat "$TMP/o3")" != "$(cat "$TMP/o4")"
 echo "LAB PASS"

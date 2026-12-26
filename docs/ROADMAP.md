@@ -18,7 +18,8 @@
       (khoá riêng ở lại máy edge).
 - [x] TLS kênh điều khiển (rustls, ghim vân tay chứng chỉ controller),
       mã đăng ký một lần gắn site/edge, hết hạn 24h, lưu dạng băm.
-- [ ] Xác thực hai chiều bằng chứng chỉ edge, cấu hình ký số + rollback.
+- [x] Xác thực hai chiều bằng vân tay chứng chỉ edge (mTLS lab, giả mạo bị chặn).
+- [ ] Cấu hình ký số + rollback.
 - [ ] Console tối thiểu: trạng thái site/đường, cảnh báo.
 
 ## Giai đoạn 3 — Pilot một chi nhánh thật
