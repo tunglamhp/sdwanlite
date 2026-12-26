@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Ngân sách dung lượng binary release đã strip (Phase 0 baseline 2026-12-26).
+# Ngân sách dung lượng binary release đã strip (Phase 1 thu nhỏ 2026-12-26;
+# số đo thật edge 1.458.528 B, controller 1.553.768 B, ngân sách chừa
+# khoảng 7% biên — xem docs/LAB-MEASUREMENTS.md).
 # Vượt ngân sách là FAIL như lỗi chức năng; không hy sinh bảo mật/dễ dùng
 # để nhỏ — muốn nới ngân sách phải ghi lý do + số đo vào docs/ROADMAP.md.
 #
@@ -13,8 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-EDGE_BUDGET=2500000
-CONTROLLER_BUDGET=2750000
+EDGE_BUDGET=1560000
+CONTROLLER_BUDGET=1665000
 
 check_file() {
   local file="$1" budget="$2" size

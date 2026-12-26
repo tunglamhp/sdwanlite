@@ -49,16 +49,24 @@ bằng chứng đo được mới sang phase sau.
   edge 2.672.840 B; release + strip controller 2.236.240 B, edge 2.135.072 B.
   RAM lúc rỗi (trung vị 3 lần): controller 3.808 KiB, console 3.052 KiB,
   edge echo 2.708 KiB; khởi động controller khoảng 2 ms, console khoảng
-  54 ms. Ngân sách chặt nhất hiện tại, vượt là FAIL trong verify
+  54 ms. Ngân sách lúc đó, vượt là FAIL trong verify
   (`scripts/size-budget.sh`, kèm kiểm âm): edge release+strip tối đa
-  2.500.000 B, controller tối đa 2.750.000 B; RAM rỗi mục tiêu edge và
+  2.500.000 B, controller tối đa 2.750.000 B (đã siết ở Phase 1 dưới
+  đây); RAM rỗi mục tiêu edge và
   controller/console mỗi tiến trình tối đa 8 MiB (lúc kiểm tra mật khẩu
   Argon2id dùng thêm khoảng 19 MiB tạm thời cho mỗi lần kiểm tra, đã ghi
   trong docs/SECURITY.md). Chi tiết số đo: docs/LAB-MEASUREMENTS.md.
-- Phase 1 — Thu nhỏ trong ngân sách: release profile (tối ưu kích thước,
-  strip, LTO khi đo được lợi thật), rà dependency từng crate, bỏ mã/thư
-  viện không dùng; mỗi thay đổi đo lại binary/RAM/khởi động, test xanh,
-  không đổi hành vi bảo mật.
+- [x] Phase 1 — Thu nhỏ trong ngân sách (lab, test + verify 9/9): release
+  profile `opt-level="s"`, `lto="fat"`, `codegen-units=1`, `strip=true`
+  (đo từng biện pháp; `"z"` và LTO thin lớn hơn nên loại; `panic="abort"`
+  loại vì controller mỗi kết nối một thread), cắt feature thừa
+  rcgen/argon2/sha2/ed25519-dalek (bỏ `pem`+`base64` khỏi cây
+  dependency). Release+strip: edge 2.135.072 → 1.458.528 B (−31,7%),
+  controller 2.236.240 → 1.553.768 B (−30,5%); RAM rỗi giảm, khởi động
+  không đổi đáng kể. Ngân sách mới, vượt là FAIL kèm kiểm âm: edge tối
+  đa 1.560.000 B, controller tối đa 1.665.000 B. Bằng chứng:
+  docs/LAB-MEASUREMENTS.md (bảng trước/sau), `scripts/verify.sh` +
+  `scripts/lab-test.sh` xanh, TLS/Argon2id/Ed25519 giữ nguyên.
 - Phase 2 — An toàn: console đăng nhập/phân quyền (đã có trong lab), cấu
   hình ký số + rollback (đã có trong lab), TLS tích hợp cho console hoặc
   hướng dẫn reverse proxy TLS chuẩn, pentest theo Rules of Engagement,
