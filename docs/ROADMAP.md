@@ -6,8 +6,8 @@
 
 ## Giai đoạn 1 — MVP đo và chọn đường (lab)
 - [x] Probe UDP đo latency/jitter/loss; EWMA + chống dao động; simulate failover.
-- [ ] Edge áp chọn đường + failover trong lab (namespace/VM), đo thời gian hội tụ.
-- [ ] QoS thoại dưới tải: đo MOS ước lượng trước/sau.
+- [x] Failover trong lab hai đường suy hao kiểm soát: hội tụ trung vị 314ms (chết hẳn) / 540ms (suy thoái), 5 lần mỗi ca, probe + lab-measure test.
+- [x] QoS thoại dưới tải bulk: MOS ước lượng 1,00 không ưu tiên → 4,38 có ưu tiên, 3 lần mỗi ca, báo cáo lab docs/LAB-MEASUREMENTS.md.
 - Cổng: test xanh + báo cáo số đo lab; chưa chạm mạng thật.
 
 ## Giai đoạn 2 — Overlay + controller tối thiểu
