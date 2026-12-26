@@ -110,10 +110,10 @@ Cách đội SD-WAN thực thi trung thực:
 | Chỉ số | Baseline |
 |---|---|
 | Chu trình dựng nền→TLS+mã một lần | 07:52–08:44 cùng ngày, 4 đợt qua cổng lab |
-| Test tự động | 13 đạt / 0 lỗi |
-| Cổng verify | 6/6 bước đạt |
+| Test tự động | 15 đạt / 0 lỗi |
+| Cổng verify | 7/7 bước đạt (gồm lab đầu-cuối) |
 | Lab đầu-cuối | LAB PASS (gồm giả mạo bị chặn, mã dùng lại bị từ chối) |
-| Lỗi cao QC bắt trước merge | 5, đã sửa 5/5 trong vòng, chờ QC vòng 2 xác nhận |
+| Lỗi cao QC bắt trước merge | 5, đã sửa 5/5 trong vòng, QC vòng 2 bắt thêm 1 BLOCK, đã sửa, chờ vòng 3 |
 | Lỗi chạm mạng thật/khách | 0 (chưa pilot, chưa merge) |
 | Việc đóng không đủ bằng chứng | 0 |
-| Điểm chưa thông | CI chưa đẩy được (quyền workflow), QC vòng 2 đang chạy |
+| Điểm chưa thông | CI chưa đẩy được (quyền workflow), QC vòng 3 đang chạy |
