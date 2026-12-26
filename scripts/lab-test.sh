@@ -53,8 +53,14 @@ if $EDGE wg-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/fa
   exit 1
 fi
 # --- Cảnh báo chủ động: REPORT số đo + lần liên lạc xác thực ---
-OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 40 2)"
+OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 40 2 25 wan-main)"
 test "$OUT" = "OK reported"
+OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" 30 0 10 wan-backup)"
+test "$OUT" = "OK reported"
+# Lịch sử đo bền, quyền 0600, đủ jitter/đường.
+test "$(stat -c %a "$STORE.history.tsv")" = 600
+grep -qP '^hub\tedge-1\twan-main\t40\t25\t2$' <(cut -f2- "$STORE.history.tsv")
+grep -qP '^hub\tedge-1\twan-backup\t30\t10\t0$' <(cut -f2- "$STORE.history.tsv")
 OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" branch-a edge-2 "$TMP/br.cert" "$TMP/br.key" 220 5)"
 test "$OUT" = "OK reported"
 test "$(stat -c %a "$STORE.seen.tsv")" = 600
@@ -483,6 +489,17 @@ assert states.get("hub") == "ok", f"hub phải ok: {states}"
 assert states.get("branch-a") == "degraded", f"branch-a phải degraded: {states}"
 br = [e for e in data["edges"] if e["site"] == "branch-a"][0]
 assert br["rtt_ms"] == 220 and br["loss_x10"] == 5, br
+# SLA 7 ngày từ lịch sử thật: tỉ lệ kèm mẫu số, tách theo đường.
+sla = data["sla"]
+assert sla["window_days"] == 7 and sla["retention_days"] == 30, sla
+assert sla["history_unreadable"] is False, sla
+paths = {(x["site"], x["path"]): x for x in sla["paths"]}
+main = paths[("hub", "wan-main")]
+assert main["samples"] == 1 and main["ok_samples"] == 1, main
+assert main["sla_percent"] == 100.0 and main["avg_jitter_ms"] == 2.5, main
+assert paths[("hub", "wan-backup")]["samples"] == 1, paths
+bra = paths[("branch-a", "-")]
+assert bra["samples"] == 1 and bra["ok_samples"] == 0 and bra["sla_percent"] == 0.0, bra
 # Mất kết nối: lùi thời điểm liên lạc của branch-b quá 5 phút trong file
 # seen (giả lập lab), API phải báo lost; file seen hỏng -> unknown.
 import os, time
@@ -625,7 +642,8 @@ kill $CONSOLE_PID; wait $CONSOLE_PID 2>/dev/null || true
 CONSOLE_PID=""
 
 # Khôi phục admin duy nhất qua truy cập file máy chủ, có audit, không lộ mật khẩu.
-SDWAN_RECOVERY_PASSWORD='lab-recovered-pass-789' ./target/debug/sdwan-controller recover-admin "$STORE" admin | grep -q '^OK'
+RECOVER_OUT="$(SDWAN_RECOVERY_PASSWORD='lab-recovered-pass-789' ./target/debug/sdwan-controller recover-admin "$STORE" admin)"
+echo "$RECOVER_OUT" | grep -q '^OK'
 grep -q 'admin_recovery' "$STORE.audit.log"
 if grep -q 'lab-recovered-pass-789' "$STORE.audit.log"; then
   echo "FAIL: audit lộ mật khẩu khôi phục" >&2; exit 1
@@ -668,4 +686,95 @@ print("console session expiry lab ok")
 PYEOF
 kill $CONSOLE2_PID; wait $CONSOLE2_PID 2>/dev/null || true
 CONSOLE2_PID=""
+
+# --- Sao lưu/khôi phục controller có kiểm chứng ---
+# Sao lưu khi controller đang chạy (khoá sổ), file 0600, không ghi đè.
+$CTRLBIN backup "$STORE" "$TMP/backup.bin" | grep -q '^OK backup '
+test "$(stat -c %a "$TMP/backup.bin")" = 600
+$CTRLBIN verify-backup "$TMP/backup.bin" | grep -q '^OK backup-valid '
+if $CTRLBIN backup "$STORE" "$TMP/backup.bin" >/dev/null 2>&1; then
+  echo "FAIL: backup ghi đè file có sẵn" >&2; exit 1
+fi
+grep -q 'controller_backup' "$STORE.audit.log"
+# Gói bị sửa một byte: verify + restore đều từ chối, sổ không đổi.
+cp "$TMP/backup.bin" "$TMP/backup-tampered.bin"
+python3 - "$TMP/backup-tampered.bin" <<'PYEOF'
+import sys
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+pos = data.find(b"hub\t")
+assert pos > 0
+data[pos] = ord("x")
+open(path, "wb").write(bytes(data))
+PYEOF
+chmod 600 "$TMP/backup-tampered.bin"
+REG_SHA_BEFORE="$(sha256sum "$STORE" | awk '{print $1}')"
+if $CTRLBIN verify-backup "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
+  echo "FAIL: gói bị sửa vẫn verify được" >&2; exit 1
+fi
+if $CTRLBIN restore "$STORE" "$TMP/backup-tampered.bin" >/dev/null 2>&1; then
+  echo "FAIL: gói bị sửa vẫn restore được" >&2; exit 1
+fi
+test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
+# Gói quyền rộng hơn 0600 bị từ chối khôi phục.
+cp "$TMP/backup.bin" "$TMP/backup-wide.bin"
+chmod 644 "$TMP/backup-wide.bin"
+if $CTRLBIN restore "$STORE" "$TMP/backup-wide.bin" >/dev/null 2>&1; then
+  echo "FAIL: gói quyền 0644 vẫn restore được" >&2; exit 1
+fi
+# Hỏng thật: dừng controller, phá sổ, xoá tài khoản/lịch sử/khoá ký,
+# chèn rác vào audit; khôi phục phải đưa mọi thành phần về bản sao lưu.
+AUTH_SHA="$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')"
+HIST_SHA="$(sha256sum "$STORE.history.tsv" | awk '{print $1}')"
+SIGN_SHA="$(sha256sum "$STORE.signing.key" | awk '{print $1}')"
+kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+echo hong >"$STORE"
+rm "$STORE.auth.tsv" "$STORE.history.tsv" "$STORE.signing.key"
+echo "rac-khong-duoc-con" >>"$STORE.audit.log"
+$CTRLBIN restore "$STORE" "$TMP/backup.bin" | grep -q '^OK restored '
+test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
+test "$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')" = "$AUTH_SHA"
+test "$(sha256sum "$STORE.history.tsv" | awk '{print $1}')" = "$HIST_SHA"
+test "$(sha256sum "$STORE.signing.key" | awk '{print $1}')" = "$SIGN_SHA"
+test "$(stat -c %a "$STORE.auth.tsv")" = 600
+test "$(stat -c %a "$STORE.signing.key")" = 600
+grep -q 'controller_restore' "$STORE.audit.log"
+if grep -q 'rac-khong-duoc-con' "$STORE.audit.log"; then
+  echo "FAIL: audit chưa về bản sao lưu" >&2; exit 1
+fi
+# Sau khôi phục: controller chạy lại, enroll + report còn chạy.
+./target/debug/sdwan-controller 127.0.0.1:$CTRL_PORT "$STORE" >"$TMP/ctrl5.log" 2>&1 &
+CTRL_PID=$!
+sleep 1
+grep -q "cert-sha256 $PIN" "$TMP/ctrl5.log"
+CODE8="$($CTRLBIN issue-code "$STORE" branch-z edge-8)"
+OUT="$(SDWAN_ENROLL_CODE="$CODE8" $EDGE enroll 127.0.0.1:$CTRL_PORT "$PIN" branch-z edge-8 CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg= "$TMP/z.cert" "$TMP/z.key")"
+echo "$OUT" | grep -q '^OK 10.77.0.'
+OUT="$($EDGE report 127.0.0.1:$CTRL_PORT "$PIN" branch-z edge-8 "$TMP/z.cert" "$TMP/z.key" 35 1 12 wan-main)"
+test "$OUT" = "OK reported"
+kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
+CTRL_PID=""
+# Đăng nhập console bằng tài khoản đã khôi phục còn chạy.
+./target/debug/sdwan-controller console "$STORE" "127.0.0.1:$CONSOLE2_PORT" --http >"$TMP/console3.log" 2>&1 &
+CONSOLE2_PID=$!
+CONSOLE2_PORT="$CONSOLE2_PORT" python3 - <<'PYEOF'
+import http.client, json, os, time
+PORT = int(os.environ["CONSOLE2_PORT"])
+for _ in range(50):
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+        conn.request("POST", "/api/login",
+                     body=json.dumps({"username": "admin",
+                                      "password": "lab-recovered-pass-789"}),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse(); resp.read(); conn.close()
+        break
+    except OSError:
+        time.sleep(0.2)
+assert resp.status == 200, f"đăng nhập sau khôi phục trả {resp.status}"
+print("login after restore lab ok")
+PYEOF
+kill $CONSOLE2_PID; wait $CONSOLE2_PID 2>/dev/null || true
+CONSOLE2_PID=""
+
 echo "LAB PASS"

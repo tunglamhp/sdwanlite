@@ -4,7 +4,7 @@ Sinh tự động từ `Cargo.lock` bằng `scripts/sbom.sh`; sửa tay sẽ b�
 `scripts/verify.sh` phát hiện lệch. Danh sách gồm cả dependency chỉ
 dùng lúc build/test và nền tảng khác mà Cargo.lock ghi nhận.
 
-Tổng số package trong Cargo.lock: 75.
+Tổng số package trong Cargo.lock: 70.
 
 | Package | Phiên bản | Nguồn | Checksum |
 |---|---|---|---|
@@ -28,7 +28,6 @@ Tổng số package trong Cargo.lock: 75.
 | ed25519-dalek | 3.0.0 | registry+https://github.com/rust-lang/crates.io-index | 6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de |
 | fiat-crypto | 0.3.0 | registry+https://github.com/rust-lang/crates.io-index | 64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24 |
 | find-msvc-tools | 0.1.18 | registry+https://github.com/rust-lang/crates.io-index | 4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1 |
-| fs2 | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | 9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213 |
 | generic-array | 0.14.7 | registry+https://github.com/rust-lang/crates.io-index | 85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a |
 | getrandom | 0.2.17 | registry+https://github.com/rust-lang/crates.io-index | ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0 |
 | hybrid-array | 0.4.16 | registry+https://github.com/rust-lang/crates.io-index | bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89 |
@@ -47,13 +46,12 @@ Tổng số package trong Cargo.lock: 75.
 | rustls | 0.23.49 | registry+https://github.com/rust-lang/crates.io-index | 4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f |
 | rustls-pki-types | 1.16.0 | registry+https://github.com/rust-lang/crates.io-index | 102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb |
 | rustls-webpki | 0.103.17 | registry+https://github.com/rust-lang/crates.io-index | e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5 |
-| sdwan-controller | 0.6.0 | workspace (mã của dự án) | — |
-| sdwan-core | 0.6.0 | workspace (mã của dự án) | — |
-| sdwan-edge | 0.6.0 | workspace (mã của dự án) | — |
+| sdwan-controller | 0.7.0 | workspace (mã của dự án) | — |
+| sdwan-core | 0.7.0 | workspace (mã của dự án) | — |
+| sdwan-edge | 0.7.0 | workspace (mã của dự án) | — |
 | semver | 1.0.28 | registry+https://github.com/rust-lang/crates.io-index | 8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd |
 | serde_core | 1.0.230 | registry+https://github.com/rust-lang/crates.io-index | 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28 |
 | serde_derive | 1.0.230 | registry+https://github.com/rust-lang/crates.io-index | b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e |
-| sha2 | 0.10.9 | registry+https://github.com/rust-lang/crates.io-index | a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283 |
 | sha2 | 0.11.3 | registry+https://github.com/rust-lang/crates.io-index | 820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c |
 | shlex | 2.0.1 | registry+https://github.com/rust-lang/crates.io-index | f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba |
 | signature | 3.0.0 | registry+https://github.com/rust-lang/crates.io-index | 28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5 |
@@ -67,9 +65,6 @@ Tổng số package trong Cargo.lock: 75.
 | untrusted | 0.9.0 | registry+https://github.com/rust-lang/crates.io-index | 8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1 |
 | version_check | 0.9.5 | registry+https://github.com/rust-lang/crates.io-index | 0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a |
 | wasi | 0.11.1+wasi-snapshot-preview1 | registry+https://github.com/rust-lang/crates.io-index | ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b |
-| winapi | 0.3.9 | registry+https://github.com/rust-lang/crates.io-index | 5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419 |
-| winapi-i686-pc-windows-gnu | 0.4.0 | registry+https://github.com/rust-lang/crates.io-index | ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6 |
-| winapi-x86_64-pc-windows-gnu | 0.4.0 | registry+https://github.com/rust-lang/crates.io-index | 712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f |
 | windows-sys | 0.52.0 | registry+https://github.com/rust-lang/crates.io-index | 282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d |
 | windows-targets | 0.52.6 | registry+https://github.com/rust-lang/crates.io-index | 9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973 |
 | windows_aarch64_gnullvm | 0.52.6 | registry+https://github.com/rust-lang/crates.io-index | 32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3 |

@@ -148,6 +148,7 @@
     table{font-size:15px}
     .form-row{grid-template-columns:1fr}
     table.real{min-width:540px}
+    table.sla{min-width:640px}
     .auth-box{margin-top:24px}
   }
 </style>
@@ -248,6 +249,17 @@
       <p style="margin:0 0 16px"><button type="button" class="primary" id="refresh">Cập nhật trạng thái</button></p>
       <div id="real-body">
         <div class="empty"><strong>Đang tải…</strong>Đang đọc trạng thái chi nhánh.</div>
+      </div>
+    </section>
+
+    <section aria-labelledby="sla-h">
+      <h2 id="sla-h" tabindex="-1">Chất lượng đường 7 ngày qua</h2>
+      <p class="lead">Tỉ lệ lần đo đạt yêu cầu (độ trễ dưới 150 mili-giây
+        và mất gói dưới 2%) trên tổng số lần đo thật của từng đường.
+        Lịch sử đo được giữ tối đa 30 ngày. Phần dữ liệu mẫu ở dưới tách
+        riêng, không trộn vào số này.</p>
+      <div id="sla-body">
+        <div class="empty"><strong>Đang tải…</strong>Đang đọc lịch sử đo.</div>
       </div>
     </section>
 
@@ -546,6 +558,57 @@
     body.appendChild(list);
   }
 
+  function num1(v){
+    return (v===null||v===undefined)?"chưa rõ":
+      v.toFixed(1).replace(".",",");
+  }
+  function renderSla(sla){
+    var body=document.getElementById("sla-body");
+    body.textContent="";
+    if(!sla||sla.history_unreadable){
+      var warn=el("div");warn.className="empty";
+      warn.appendChild(el("strong","Chưa đọc được lịch sử đo"));
+      warn.appendChild(el("span","Lịch sử đo trên máy chủ đang hỏng hoặc chưa nối được, nên không hiển thị tỉ lệ nào thay thế."));
+      body.appendChild(warn);return;
+    }
+    var paths=sla.paths||[];
+    if(!paths.length){
+      var empty=el("div");empty.className="empty";
+      empty.appendChild(el("strong","Chưa có số đo nào trong 7 ngày qua"));
+      empty.appendChild(el("span","Khi thiết bị tại chi nhánh báo số đo đường truyền, tỉ lệ đạt yêu cầu sẽ hiện tại đây kèm số lần đo."));
+      body.appendChild(empty);return;
+    }
+    var from=new Date(sla.from_unix*1000).toLocaleDateString("vi-VN");
+    var to=new Date(sla.to_unix*1000).toLocaleDateString("vi-VN");
+    body.appendChild(el("p","Khoảng thời gian: "+from+" đến "+to+"."));
+    var scroll=el("div");scroll.className="table-scroll";
+    var table=el("table");table.className="sla";
+    table.appendChild(el("caption","Tỉ lệ đạt yêu cầu theo chi nhánh và đường truyền"));
+    var thead=el("thead");var hrow=el("tr");
+    ["Chi nhánh","Đường","Đạt yêu cầu","Độ trễ trung bình","Chao đảo trung bình","Mất gói trung bình"]
+    .forEach(function(h,i){
+      var th=el("th",h);th.scope="col";if(i>=2){th.className="num";}
+      hrow.appendChild(th);
+    });
+    thead.appendChild(hrow);table.appendChild(thead);
+    var tbody=el("tbody");
+    paths.forEach(function(p){
+      var row=el("tr");
+      row.appendChild(el("td",p.site+" · "+p.edge));
+      row.appendChild(el("td",p.path==="-"?"Chưa đặt tên":p.path));
+      var slaCell=el("td",num1(p.sla_percent)+"% ("+p.ok_samples+"/"+p.samples+" lần đo)");
+      slaCell.className="num";row.appendChild(slaCell);
+      [num1(p.avg_rtt_ms)+" mili-giây",
+       p.avg_jitter_ms===null?"chưa rõ":num1(p.avg_jitter_ms)+" mili-giây",
+       num1(p.avg_loss_percent)+"%"].forEach(function(v){
+        var td=el("td",v);td.className="num";row.appendChild(td);
+      });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);scroll.appendChild(table);
+    body.appendChild(scroll);
+  }
+
   function renderStatus(data){
     setVersion(data.version);
     var body=document.getElementById("real-body");
@@ -560,9 +623,11 @@
       body.appendChild(empty);
       announce("Chưa có chi nhánh thật nào đã đăng ký.");
       renderAlerts(edges);
+      renderSla(data.sla);
       return;
     }
     renderAlerts(edges);
+    renderSla(data.sla);
     var sites={};
     edges.forEach(function(e){sites[e.site]=true;});
     var grid=el("div");grid.className="grid";
@@ -626,6 +691,7 @@
         "Trang này chưa nối được tới bộ điều phối trung tâm, nên không hiển thị số liệu nào " +
         "thay thế. Phần dữ liệu mẫu bên dưới vẫn chỉ là số mẫu."));
       body.appendChild(empty);
+      renderSla(null);
     });
   }
 

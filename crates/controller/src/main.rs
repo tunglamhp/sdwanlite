@@ -8,11 +8,20 @@
 //!   lưu dạng băm SHA-256 và bị tiêu huỷ ngay sau lần dùng đúng đầu tiên.
 //! - `PEERS <site> <edge>` (edge đã đăng ký) -> các dòng PEER, kết thúc `END`
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
-//! - `REPORT <site> <edge> <rtt_ms> <loss_x10>` (mTLS như PEERS) -> `OK
-//!   reported`: edge báo số đo đường gần nhất (độ trễ mili-giây, mất gói
-//!   phần trăm nhân 10) để console cảnh báo chủ động; số ngoài trần bị
-//!   từ chối. Lần liên lạc xác thực gần nhất (ENROLL/PEERS/CONFIG/REPORT)
-//!   ghi ở `<store>.seen.tsv` quyền 0600.
+//! - `REPORT <site> <edge> <rtt_ms> <loss_x10> [jitter_x10|-] [path]`
+//!   (mTLS như PEERS) -> `OK reported`: edge báo số đo đường (độ trễ
+//!   mili-giây, mất gói/jitter phần trăm/mili-giây nhân 10, tên đường);
+//!   số ngoài trần bị từ chối. Lần liên lạc gần nhất ghi ở
+//!   `<store>.seen.tsv`, lịch sử đo ở `<store>.history.tsv` (cả hai 0600;
+//!   lịch sử giữ tối đa 30 ngày và 50.000 mẫu mới nhất, console báo SLA
+//!   7 ngày kèm mẫu số). Dạng REPORT cũ 2 số vẫn được nhận (jitter chưa
+//!   rõ, đường `-`).
+//! - `backup <store> <file>`, `verify-backup <file>`,
+//!   `restore <store> <file>`: sao lưu một file 0600 gồm sổ/tài khoản/
+//!   audit/seen/lịch sử/khoá ký/chứng chỉ kèm manifest SHA-256 từng
+//!   file và checksum toàn gói; khôi phục kiểm chứng trước/sau, ghi
+//!   nguyên tử từng file, lỗi thì quay về trạng thái trước khôi phục.
+//!   Dừng controller/console trước khi khôi phục.
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
 //!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + mạng site (dòng SITE:
 //!   LAN/MTU/DNS từng site, khi đã khai) + peer, dòng SIGNATURE, END.
@@ -40,8 +49,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use sha2::{Digest, Sha256};
 
 mod auth;
 
@@ -176,9 +183,11 @@ struct Registry {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn now_unix() -> u64 {
@@ -316,6 +325,247 @@ fn seen_state(entry: Option<&SeenEntry>, now: u64) -> (&'static str, Option<u64>
     let degraded = e.rtt_ms.is_some_and(|r| r >= DEGRADED_RTT_MS)
         || e.loss_x10.is_some_and(|l| l >= DEGRADED_LOSS_X10);
     (if degraded { "degraded" } else { "ok" }, Some(age))
+}
+
+// ---- Lịch sử chất lượng đường + SLA ------------------------------------
+// Mỗi REPORT xác thực thêm một mẫu vào `<store>.history.tsv` (0600, ghi
+// nguyên tử dưới khoá sổ): unix, site, edge, đường, rtt_ms, jitter_x10
+// (mili-giây nhân 10, `-` khi edge cũ không báo), loss_x10. Không chứa
+// secret/nội dung lưu lượng. Retention rõ: tối đa 30 ngày VÀ tối đa
+// 50.000 mẫu mới nhất (trần nào chạm trước thì cắt theo trần đó); mẫu
+// cùng site/edge/đường trong 10 giây bị gộp thành mẫu mới nhất để một
+// edge báo dồn dập không đẩy lịch sử của edge khác ra ngoài trần.
+const HISTORY_RETENTION_S: u64 = 30 * 86_400;
+const HISTORY_MAX_ENTRIES: usize = 50_000;
+const HISTORY_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SLA_WINDOW_S: u64 = 7 * 86_400;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryEntry {
+    unix: u64,
+    site: String,
+    edge: String,
+    path: String,
+    rtt_ms: u32,
+    jitter_x10: Option<u32>,
+    loss_x10: u32,
+}
+
+fn history_path(store: &str) -> String {
+    format!("{store}.history.tsv")
+}
+
+fn parse_history(text: &str) -> Result<Vec<HistoryEntry>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let bad = || format!("history line {} invalid", i + 1);
+        if f.len() != 7
+            || !valid_name(f[1])
+            || !valid_name(f[2])
+            || !(f[3] == "-" || valid_name(f[3]))
+        {
+            return Err(bad());
+        }
+        let num = |v: &str, max: u32| -> Result<u32, String> {
+            let n: u32 = v.parse().map_err(|_| bad())?;
+            if n > max || v != n.to_string() {
+                return Err(bad());
+            }
+            Ok(n)
+        };
+        let unix: u64 = f[0].parse().map_err(|_| bad())?;
+        if f[0] != unix.to_string() {
+            return Err(bad());
+        }
+        out.push(HistoryEntry {
+            unix,
+            site: f[1].to_string(),
+            edge: f[2].to_string(),
+            path: f[3].to_string(),
+            rtt_ms: num(f[4], 10_000)?,
+            jitter_x10: if f[5] == "-" {
+                None
+            } else {
+                Some(num(f[5], 10_000)?)
+            },
+            loss_x10: num(f[6], 1_000)?,
+        });
+        if out.len() > HISTORY_MAX_ENTRIES {
+            return Err(bad());
+        }
+    }
+    Ok(out)
+}
+
+/// Cắt lịch sử theo retention + trần mẫu + gộp mẫu dồn dập, tại `now`.
+/// Mẫu ở tương lai quá 300 giây (lệch đồng hồ bất thường) bị loại để
+/// không làm sai khoảng báo cáo.
+fn prune_history(mut entries: Vec<HistoryEntry>, now: u64) -> Vec<HistoryEntry> {
+    let from = now.saturating_sub(HISTORY_RETENTION_S);
+    entries.retain(|e| e.unix >= from && e.unix <= now.saturating_add(300));
+    entries.sort_by_key(|e| e.unix);
+    // Gộp: mẫu mới hơn trong 10 giây cùng site/edge/đường thay mẫu cũ.
+    let mut kept: Vec<HistoryEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        if let Some(prev) = kept
+            .iter_mut()
+            .rev()
+            .find(|p: &&mut HistoryEntry| p.site == e.site && p.edge == e.edge && p.path == e.path)
+        {
+            if e.unix.saturating_sub(prev.unix) < 10 {
+                *prev = e;
+                continue;
+            }
+        }
+        kept.push(e);
+    }
+    if kept.len() > HISTORY_MAX_ENTRIES {
+        kept.drain(..kept.len() - HISTORY_MAX_ENTRIES);
+    }
+    kept
+}
+
+fn render_history(entries: &[HistoryEntry]) -> String {
+    let mut out = String::new();
+    for e in entries {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            e.unix,
+            e.site,
+            e.edge,
+            e.path,
+            e.rtt_ms,
+            e.jitter_x10
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            e.loss_x10
+        ));
+    }
+    out
+}
+
+/// Ghi một mẫu lịch sử. Người gọi giữ khoá sổ. File lịch sử hỏng: lỗi rõ
+/// (không tự xoá bằng chứng), REPORT báo storage để vận hành viên xử lý.
+fn record_history(
+    store: &str,
+    site: &str,
+    edge: &str,
+    path: &str,
+    rtt_ms: u32,
+    jitter_x10: Option<u32>,
+    loss_x10: u32,
+) -> std::io::Result<()> {
+    let file = history_path(store);
+    let mut entries = match read_bounded_file(&file, HISTORY_MAX_BYTES) {
+        Ok(bytes) => parse_history(&String::from_utf8_lossy(&bytes))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "history-corrupt"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    // Trần đường phân biệt mỗi edge: edge xác thực không được bịa vô hạn
+    // tên đường làm phình báo cáo SLA/lịch sử của người khác.
+    let mut paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for e in entries.iter().filter(|e| e.site == site && e.edge == edge) {
+        paths.insert(e.path.as_str());
+    }
+    if !paths.contains(path) && paths.len() >= 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "too-many-paths",
+        ));
+    }
+    let now = now_unix();
+    entries.push(HistoryEntry {
+        unix: now,
+        site: site.to_string(),
+        edge: edge.to_string(),
+        path: path.to_string(),
+        rtt_ms,
+        jitter_x10,
+        loss_x10,
+    });
+    let entries = prune_history(entries, now);
+    write_atomic_secret(&file, render_history(&entries).as_bytes())
+}
+
+/// Số thập phân một chữ số từ tử/mẫu nguyên (tránh float trong JSON).
+fn decimal1(numerator: u64, denominator: u64) -> String {
+    if denominator == 0 {
+        return "null".to_string();
+    }
+    let x10 = numerator * 10 / denominator;
+    format!("{}.{}", x10 / 10, x10 % 10)
+}
+
+/// JSON SLA 7 ngày theo site/edge/đường: tỉ lệ đạt luôn kèm mẫu số
+/// (ok_samples/samples), khoảng thời gian from/to, ngưỡng rõ ràng.
+/// Đạt = rtt < 150 ms và mất gói < 2,0% (cùng ngưỡng cảnh báo suy thoái).
+/// Không mẫu = paths rỗng trung thực; lịch sử hỏng = history_unreadable.
+fn sla_json(history_text: Option<&str>, now: u64) -> String {
+    let from = now.saturating_sub(SLA_WINDOW_S);
+    let head = format!(
+        "\"window_days\":7,\"from_unix\":{from},\"to_unix\":{now},\"rtt_threshold_ms\":{DEGRADED_RTT_MS},\"loss_threshold_x10\":{DEGRADED_LOSS_X10},\"retention_days\":30"
+    );
+    let entries = match history_text {
+        None => Vec::new(),
+        Some(text) => match parse_history(text) {
+            Ok(entries) => entries,
+            Err(_) => {
+                return format!("{{{head},\"history_unreadable\":true,\"paths\":[]}}");
+            }
+        },
+    };
+    // (samples, ok, rtt_sum, jitter_sum_x10, jitter_n, loss_sum_x10, first, last)
+    type Agg = (u64, u64, u64, u64, u64, u64, u64, u64);
+    let mut groups: BTreeMap<(String, String, String), Agg> = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.unix >= from && e.unix <= now) {
+        let a = groups
+            .entry((e.site.clone(), e.edge.clone(), e.path.clone()))
+            .or_insert((0, 0, 0, 0, 0, 0, e.unix, e.unix));
+        a.0 += 1;
+        if e.rtt_ms < DEGRADED_RTT_MS && e.loss_x10 < DEGRADED_LOSS_X10 {
+            a.1 += 1;
+        }
+        a.2 += e.rtt_ms as u64;
+        if let Some(j) = e.jitter_x10 {
+            a.3 += j as u64;
+            a.4 += 1;
+        }
+        a.5 += e.loss_x10 as u64;
+        a.6 = a.6.min(e.unix);
+        a.7 = a.7.max(e.unix);
+    }
+    let paths: Vec<String> = groups
+        .iter()
+        .map(|((site, edge, path), a)| {
+            format!(
+                "{{\"site\":\"{}\",\"edge\":\"{}\",\"path\":\"{}\",\"samples\":{},\"ok_samples\":{},\"sla_percent\":{},\"avg_rtt_ms\":{},\"avg_jitter_ms\":{},\"avg_loss_percent\":{},\"first_unix\":{},\"last_unix\":{}}}",
+                json_escape(site),
+                json_escape(edge),
+                json_escape(path),
+                a.0,
+                a.1,
+                decimal1(a.1 * 100, a.0),
+                decimal1(a.2, a.0),
+                if a.4 == 0 {
+                    "null".to_string()
+                } else {
+                    decimal1(a.3, a.4 * 10)
+                },
+                decimal1(a.5, a.0 * 10),
+                a.6,
+                a.7
+            )
+        })
+        .collect();
+    format!(
+        "{{{head},\"history_unreadable\":false,\"paths\":[{}]}}",
+        paths.join(",")
+    )
 }
 
 /// So sánh hằng-thời-gian cho băm mã đăng ký.
@@ -763,13 +1013,12 @@ fn reload_locked(reg: &mut Registry) -> bool {
 }
 
 fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
-    use fs2::FileExt;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(format!("{store}.lock"))?;
-    file.lock_exclusive()?;
+    file.lock()?;
     Ok(file)
 }
 
@@ -889,9 +1138,20 @@ fn handle(
             ["CONFIG", site, edge] => {
                 config_reply(&registry, site, edge, &peer_fingerprint, &signing_seed.0)
             }
-            ["REPORT", site, edge, rtt, loss] => {
-                report_reply(&registry, site, edge, rtt, loss, &peer_fingerprint)
-            }
+            ["REPORT", site, edge, rtt, loss] => report_reply(
+                &registry,
+                site,
+                edge,
+                (rtt, loss, "-", "-"),
+                &peer_fingerprint,
+            ),
+            ["REPORT", site, edge, rtt, loss, jitter, path] => report_reply(
+                &registry,
+                site,
+                edge,
+                (rtt, loss, jitter, path),
+                &peer_fingerprint,
+            ),
             ["POLICY"] => concat!(
                 "CLASS realtime max_latency_ms=150 max_jitter_ms=30 max_loss=0.01\n",
                 "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02\n",
@@ -923,7 +1183,6 @@ impl Drop for SigningSeed {
 }
 
 fn signing_lock(store: &str) -> std::fs::File {
-    use fs2::FileExt;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -934,7 +1193,7 @@ fn signing_lock(store: &str) -> std::fs::File {
     let f = opts
         .open(format!("{store}.signing.lock"))
         .expect("open signing lock");
-    f.lock_exclusive().expect("lock signing key");
+    f.lock().expect("lock signing key");
     f
 }
 
@@ -1295,10 +1554,11 @@ fn report_reply(
     registry: &Arc<Mutex<Registry>>,
     site: &str,
     edge: &str,
-    rtt: &str,
-    loss: &str,
+    // (rtt_ms, loss_x10, jitter_x10, path) dạng chuỗi giao thức.
+    metrics: (&str, &str, &str, &str),
     peer_fingerprint: &Option<String>,
 ) -> String {
+    let (rtt, loss, jitter, path) = metrics;
     // Số đo phải dạng chuẩn trong trần; dạng lạ bị từ chối trước khi chạm sổ.
     let parse = |v: &str, max: u32| -> Option<u32> {
         let n: u32 = v.parse().ok()?;
@@ -1307,6 +1567,17 @@ fn report_reply(
     let (Some(rtt_ms), Some(loss_x10)) = (parse(rtt, 10_000), parse(loss, 1_000)) else {
         return "ERR invalid-metrics\n".to_string();
     };
+    let jitter_x10 = if jitter == "-" {
+        None
+    } else {
+        match parse(jitter, 10_000) {
+            Some(v) => Some(v),
+            None => return "ERR invalid-metrics\n".to_string(),
+        }
+    };
+    if !(path == "-" || valid_name(path)) {
+        return "ERR invalid-metrics\n".to_string();
+    }
     let Some(mut reg) = lock_mutex(registry) else {
         return "ERR storage\n".to_string();
     };
@@ -1324,6 +1595,21 @@ fn report_reply(
         .unwrap_or(false);
     if !known {
         return "ERR not-authenticated\n".to_string();
+    }
+    // Lịch sử trước, seen sau: lịch sử hỏng thì báo lỗi rõ và không cập
+    // nhật seen, tránh console hiện "thông suốt" trên nền lịch sử hỏng.
+    if record_history(
+        &reg.store_path.clone(),
+        site,
+        edge,
+        path,
+        rtt_ms,
+        jitter_x10,
+        loss_x10,
+    )
+    .is_err()
+    {
+        return "ERR storage\n".to_string();
     }
     match record_seen(
         &reg.store_path.clone(),
@@ -1663,6 +1949,369 @@ fn list_site_networks_cli(store: &str) {
     }
 }
 
+// ---- Sao lưu / khôi phục controller ------------------------------------
+// Một file sao lưu duy nhất quyền 0600, định dạng:
+//   SDWANLITE-BACKUP 1
+//   created <unix>
+//   version <phiên bản>
+//   FILE <tên-logic> <số-byte> <sha256>\n<nội dung thô>\n   (lặp lại)
+//   END <sha256 của mọi byte trước dòng END>
+// Tên logic thuộc danh sách trắng cố định (không đường dẫn tuỳ ý nên
+// khôi phục không ghi ra ngoài các file trạng thái của store). Gói chứa
+// khoá riêng/băm mật khẩu nên: file 0600, không ghi đè file có sẵn, khôi
+// phục từ chối file quyền rộng hơn 0600, log chỉ in số file/số byte.
+// Khôi phục: kiểm checksum + phân tích ngữ nghĩa (sổ/tài khoản/seen/
+// lịch sử/khoá ký) TRƯỚC khi chạm đĩa; chụp trạng thái hiện tại trong bộ
+// nhớ; ghi nguyên tử từng file; file vắng mặt trong gói bị xoá để về
+// đúng trạng thái đã sao lưu; kiểm chứng lại sau ghi; bất kỳ lỗi nào
+// cũng quay về ảnh chụp trước khôi phục. Vận hành viên phải dừng
+// controller/console trước khi khôi phục (khoá file chỉ chặn các lệnh
+// CLI cùng dùng khoá, không chặn tiến trình đang chạy đọc trạng thái cũ).
+const BACKUP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const BACKUP_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+fn backup_members(store: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("registry", store.to_string()),
+        ("accounts", auth::accounts_path(store)),
+        ("audit", auth::audit_path(store)),
+        ("seen", seen_path(store)),
+        ("history", history_path(store)),
+        ("signing-key", format!("{store}.signing.key")),
+        ("signing-key-prev", format!("{store}.signing.key.prev")),
+        ("signing-rotation", format!("{store}.signing-rotation.txt")),
+        ("cert", format!("{store}.cert.der")),
+        ("key", format!("{store}.key.der")),
+        ("console-cert", format!("{store}.console.cert.der")),
+        ("console-key", format!("{store}.console.key.der")),
+    ]
+}
+
+/// Phân tích ngữ nghĩa các thành phần có cấu trúc; thành phần nhị phân
+/// (chứng chỉ/khoá DER) chỉ kiểm không rỗng và trong trần. Lỗi trả tên
+/// thành phần, không kèm nội dung.
+fn validate_backup_members(members: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let get = |name: &str| members.iter().find(|(n, _)| n == name).map(|(_, b)| b);
+    let Some(registry) = get("registry") else {
+        return Err("gói thiếu sổ đăng ký".to_string());
+    };
+    fn text<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
+        std::str::from_utf8(bytes).map_err(|_| format!("{name} không phải UTF-8"))
+    }
+    Registry::parse(text("registry", registry)?, "")
+        .map_err(|_| "sổ đăng ký trong gói hỏng".to_string())?;
+    if let Some(b) = get("accounts") {
+        auth::parse_accounts(text("accounts", b)?)
+            .map_err(|_| "file tài khoản trong gói hỏng".to_string())?;
+    }
+    if let Some(b) = get("seen") {
+        parse_seen(text("seen", b)?).map_err(|_| "file seen trong gói hỏng".to_string())?;
+    }
+    if let Some(b) = get("history") {
+        parse_history(text("history", b)?).map_err(|_| "lịch sử đo trong gói hỏng".to_string())?;
+    }
+    for name in ["signing-key", "signing-key-prev"] {
+        if let Some(b) = get(name) {
+            let seed = text(name, b)?.trim();
+            if hex_decode(seed).map(|v| v.len()) != Some(32) {
+                return Err(format!("{name} trong gói hỏng"));
+            }
+        }
+    }
+    for name in ["cert", "key", "console-cert", "console-key"] {
+        if let Some(b) = get(name) {
+            if b.is_empty() || b.len() > 64 * 1024 {
+                return Err(format!("{name} trong gói hỏng"));
+            }
+        }
+    }
+    // Cặp chứng chỉ/khoá phải đi cùng nhau, không khôi phục nửa cặp.
+    for (cert, key) in [("cert", "key"), ("console-cert", "console-key")] {
+        if get(cert).is_some() != get(key).is_some() {
+            return Err(format!("gói thiếu một nửa cặp {cert}/{key}"));
+        }
+    }
+    Ok(())
+}
+
+fn build_backup(store: &str) -> Result<Vec<u8>, String> {
+    let _lock = store_lock(store).map_err(|e| format!("không khoá được sổ: {e}"))?;
+    let _alock =
+        auth::accounts_lock(store).map_err(|e| format!("không khoá được tài khoản: {e}"))?;
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    for (name, path) in backup_members(store) {
+        match read_bounded_file(&path, BACKUP_MAX_FILE_BYTES) {
+            Ok(bytes) => {
+                total += bytes.len() as u64;
+                if total > BACKUP_MAX_TOTAL_BYTES {
+                    return Err("trạng thái vượt trần sao lưu 16 MiB".to_string());
+                }
+                members.push((name.to_string(), bytes));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if name == "registry" {
+                    return Err("chưa có sổ đăng ký để sao lưu".to_string());
+                }
+            }
+            Err(_) => return Err(format!("không đọc được {name} (hoặc vượt trần 8 MiB)")),
+        }
+    }
+    // Seen/lịch sử là dữ liệu đo: hỏng thì loại khỏi gói kèm cảnh báo rõ
+    // thay vì chặn sao lưu toàn bộ lúc sự cố; sau khôi phục trạng thái sẽ
+    // "chưa rõ"/trống trung thực. Sổ/tài khoản/khoá hỏng vẫn chặn cứng.
+    members.retain(|(name, bytes)| {
+        let ok = match name.as_str() {
+            "seen" => std::str::from_utf8(bytes)
+                .map(parse_seen)
+                .is_ok_and(|r| r.is_ok()),
+            "history" => std::str::from_utf8(bytes)
+                .map(parse_history)
+                .is_ok_and(|r| r.is_ok()),
+            _ => true,
+        };
+        if !ok {
+            eprintln!("WARN {name} hỏng nên không đưa vào gói sao lưu");
+        }
+        ok
+    });
+    validate_backup_members(&members)?;
+    let mut out = format!(
+        "SDWANLITE-BACKUP 1\ncreated {}\nversion {}\n",
+        now_unix(),
+        env!("CARGO_PKG_VERSION")
+    )
+    .into_bytes();
+    for (name, bytes) in &members {
+        out.extend_from_slice(
+            format!("FILE {name} {} {}\n", bytes.len(), sha256_hex(bytes)).as_bytes(),
+        );
+        out.extend_from_slice(bytes);
+        out.push(b'\n');
+    }
+    let checksum = sha256_hex(&out);
+    out.extend_from_slice(format!("END {checksum}\n").as_bytes());
+    Ok(out)
+}
+
+/// Phân tích + kiểm chứng toàn gói. Trả danh sách (tên, nội dung).
+fn parse_backup(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if bytes.len() as u64 > BACKUP_MAX_TOTAL_BYTES + 64 * 1024 {
+        return Err("gói sao lưu vượt trần".to_string());
+    }
+    // Dòng END là dòng cuối; checksum phủ mọi byte trước nó. Quét trên
+    // byte thô (nội dung DER nhị phân không qua chuyển đổi chuỗi).
+    let Some(end_pos) = bytes.windows(5).rposition(|w| w == b"\nEND ") else {
+        return Err("gói thiếu dòng END".to_string());
+    };
+    let end_line =
+        std::str::from_utf8(&bytes[end_pos + 1..]).map_err(|_| "dòng END hỏng".to_string())?;
+    let claimed = end_line
+        .strip_prefix("END ")
+        .and_then(|v| v.strip_suffix('\n'))
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("dòng END hỏng")?;
+    if sha256_hex(&bytes[..end_pos + 1]) != claimed {
+        return Err("checksum toàn gói không khớp".to_string());
+    }
+    let mut pos = 0usize;
+    let next_line = |pos: &mut usize| -> Result<String, String> {
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos] != b'\n' {
+            *pos += 1;
+        }
+        if *pos >= bytes.len() {
+            return Err("gói cụt".to_string());
+        }
+        let line = String::from_utf8(bytes[start..*pos].to_vec())
+            .map_err(|_| "tiêu đề gói không phải UTF-8".to_string())?;
+        *pos += 1;
+        Ok(line)
+    };
+    if next_line(&mut pos)? != "SDWANLITE-BACKUP 1" {
+        return Err("không phải gói sao lưu SDWANLITE bản 1".to_string());
+    }
+    let created = next_line(&mut pos)?;
+    if !created.starts_with("created ") || created[8..].parse::<u64>().is_err() {
+        return Err("dòng created hỏng".to_string());
+    }
+    if !next_line(&mut pos)?.starts_with("version ") {
+        return Err("dòng version hỏng".to_string());
+    }
+    let allowed: Vec<&str> = backup_members("").iter().map(|(n, _)| *n).collect();
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    while pos <= end_pos {
+        if pos == end_pos + 1 {
+            break;
+        }
+        let header = next_line(&mut pos)?;
+        let f: Vec<&str> = header.split(' ').collect();
+        if f.len() != 4 || f[0] != "FILE" || !allowed.contains(&f[1]) {
+            return Err("tiêu đề FILE hỏng hoặc tên ngoài danh sách trắng".to_string());
+        }
+        if members.iter().any(|(n, _)| n == f[1]) {
+            return Err("gói trùng thành phần".to_string());
+        }
+        let len: usize = f[2].parse().map_err(|_| "độ dài FILE hỏng")?;
+        if len as u64 > BACKUP_MAX_FILE_BYTES || f[2] != len.to_string() {
+            return Err("độ dài FILE vượt trần".to_string());
+        }
+        total += len as u64;
+        if total > BACKUP_MAX_TOTAL_BYTES {
+            return Err("gói vượt trần tổng".to_string());
+        }
+        if pos + len >= bytes.len() || bytes[pos + len] != b'\n' {
+            return Err("nội dung FILE cụt".to_string());
+        }
+        let content = bytes[pos..pos + len].to_vec();
+        if sha256_hex(&content) != f[3] {
+            return Err(format!("checksum {} không khớp", f[1]));
+        }
+        members.push((f[1].to_string(), content));
+        pos += len + 1;
+    }
+    if pos != end_pos + 1 {
+        return Err("gói có byte thừa".to_string());
+    }
+    validate_backup_members(&members)?;
+    Ok(members)
+}
+
+fn read_backup_file(path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    // Gói chứa khoá riêng: quyền rộng hơn 0600 là từ chối, không đọc tiếp.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("không đọc được gói sao lưu: {e}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err("gói sao lưu quyền rộng hơn 0600; siết quyền rồi thử lại".to_string());
+        }
+    }
+    let bytes = read_bounded_file(path, BACKUP_MAX_TOTAL_BYTES + 64 * 1024)
+        .map_err(|_| "không đọc được gói sao lưu (hoặc vượt trần)".to_string())?;
+    parse_backup(&bytes)
+}
+
+fn backup_cli(store: &str, dest: &str) {
+    require_audit_writable(store, "sao lưu");
+    let bytes = match build_backup(store) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("ERR sao lưu thất bại: {e}");
+            std::process::exit(1);
+        }
+    };
+    // create_new 0600: không ghi đè bản sao lưu cũ, không cửa sổ umask.
+    if let Err(e) = write_new_file(dest, &bytes, 0o600) {
+        eprintln!("ERR không ghi được file sao lưu (đã tồn tại?): {e}");
+        std::process::exit(1);
+    }
+    audit_checked_or_exit(store, "controller_backup", "backup");
+    println!("OK backup {} bytes", bytes.len());
+}
+
+fn verify_backup_cli(path: &str) {
+    match read_backup_file(path) {
+        Ok(members) => {
+            let total: usize = members.iter().map(|(_, b)| b.len()).sum();
+            println!("OK backup-valid {} files {} bytes", members.len(), total);
+        }
+        Err(e) => {
+            eprintln!("ERR gói sao lưu không hợp lệ: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn restore_cli(store: &str, src: &str) {
+    let members = match read_backup_file(src) {
+        Ok(members) => members,
+        Err(e) => {
+            eprintln!("ERR khôi phục bị từ chối trước khi chạm đĩa: {e}");
+            std::process::exit(1);
+        }
+    };
+    let _lock = store_lock(store).expect("lock store for restore");
+    let _alock = auth::accounts_lock(store).expect("lock accounts for restore");
+    let paths = backup_members(store);
+    // Ảnh chụp trạng thái hiện tại để rollback khi bất kỳ bước nào lỗi.
+    let mut snapshot: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    for (name, path) in &paths {
+        match read_bounded_file(path, BACKUP_MAX_FILE_BYTES) {
+            Ok(bytes) => snapshot.push((name.to_string(), Some(bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                snapshot.push((name.to_string(), None))
+            }
+            Err(_) => {
+                eprintln!("ERR không chụp được trạng thái hiện tại ({name}); chưa chạm đĩa");
+                std::process::exit(1);
+            }
+        }
+    }
+    let apply = |want: &[(String, Option<Vec<u8>>)]| -> Result<(), String> {
+        for (name, path) in &paths {
+            let content = want
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, b)| b.as_ref());
+            match content {
+                Some(bytes) => write_atomic_secret(path, bytes)
+                    .map_err(|_| format!("không ghi được {name}"))?,
+                None => match std::fs::remove_file(path) {
+                    Ok(()) => sync_parent_dir(path).map_err(|_| "không sync thư mục")?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(format!("không xoá được {name} cũ")),
+                },
+            }
+        }
+        Ok(())
+    };
+    let want: Vec<(String, Option<Vec<u8>>)> = paths
+        .iter()
+        .map(|(name, _)| {
+            (
+                name.to_string(),
+                members
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, b)| b.clone()),
+            )
+        })
+        .collect();
+    let verify_after = |want: &[(String, Option<Vec<u8>>)]| -> Result<(), String> {
+        for (name, path) in &paths {
+            let expected = want
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, b)| b.as_ref());
+            match (expected, read_bounded_file(path, BACKUP_MAX_FILE_BYTES)) {
+                (Some(bytes), Ok(on_disk)) if &on_disk == bytes => {}
+                (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(format!("kiểm chứng sau khôi phục lệch ở {name}")),
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = apply(&want).and_then(|()| verify_after(&want)) {
+        // Rollback về ảnh chụp trước khôi phục rồi kiểm chứng lại.
+        match apply(&snapshot).and_then(|()| verify_after(&snapshot)) {
+            Ok(()) => eprintln!("ERR khôi phục thất bại ({e}); đã quay về trạng thái trước"),
+            Err(re) => eprintln!(
+                "ERR khôi phục thất bại ({e}) và rollback cũng lỗi ({re}); kiểm tra thủ công ngay"
+            ),
+        }
+        std::process::exit(1);
+    }
+    drop(_alock);
+    drop(_lock);
+    audit_checked_or_exit(store, "controller_restore", "backup");
+    println!("OK restored {} files", members.len());
+}
+
 // ---- Console lab có đăng nhập/phân quyền --------------------------------
 // HTTP tối giản bằng std trên TLS tích hợp (rustls, chứng chỉ tự sinh
 // riêng cho console, vân tay in ra để người dùng so khớp/ghim) hoặc HTTP
@@ -1672,7 +2321,8 @@ fn list_site_networks_cli(store: &str) {
 // định của trình duyệt và không tuyên bố an toàn khi mở thẳng ra
 // Internet: người dùng phải so khớp vân tay qua kênh tin cậy.
 
-const CONSOLE_HTML: &str = include_str!("console.html");
+// Bản nhúng đã thu nhỏ lúc build (build.rs); nguồn console.html dễ đọc.
+const CONSOLE_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/console.min.html"));
 const LOGO_SVG: &str = include_str!("../../../assets/logo.svg");
 const LOGO_DARK_SVG: &str = include_str!("../../../assets/logo-dark.svg");
 const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
@@ -1700,6 +2350,7 @@ fn json_escape(text: &str) -> String {
 fn console_status_json(
     store_text: Option<&str>,
     seen_text: Option<&str>,
+    history_text: Option<&str>,
     now: u64,
 ) -> Result<String, String> {
     // Dùng chung phân tích + validate ngữ nghĩa của sổ đăng ký: sổ hỏng
@@ -1739,10 +2390,11 @@ fn console_status_json(
         }
     };
     Ok(format!(
-        "{{\"version\":\"{}\",\"config_version\":{},\"edges\":[{}]}}",
+        "{{\"version\":\"{}\",\"config_version\":{},\"edges\":[{}],\"sla\":{}}}",
         env!("CARGO_PKG_VERSION"),
         config_version,
-        edges.join(",")
+        edges.join(","),
+        sla_json(history_text, now)
     ))
 }
 
@@ -2309,7 +2961,13 @@ fn console_dispatch(
                 }
             };
             let seen_text = std::fs::read_to_string(seen_path(&ctx.store)).ok();
-            match console_status_json(store_text.as_deref(), seen_text.as_deref(), now_unix()) {
+            let history_text = std::fs::read_to_string(history_path(&ctx.store)).ok();
+            match console_status_json(
+                store_text.as_deref(),
+                seen_text.as_deref(),
+                history_text.as_deref(),
+                now_unix(),
+            ) {
                 Ok(json) => json_reply(200, json),
                 Err(_) => error_reply(
                     500,
@@ -3265,6 +3923,33 @@ fn main() {
         }
         _ => {}
     }
+    match args.get(1).map(String::as_str) {
+        Some("backup") => {
+            let (Some(store), Some(dest)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: backup <store> <file>");
+                std::process::exit(2);
+            };
+            backup_cli(store, dest);
+            return;
+        }
+        Some("verify-backup") => {
+            let Some(path) = args.get(2) else {
+                eprintln!("dùng: verify-backup <file>");
+                std::process::exit(2);
+            };
+            verify_backup_cli(path);
+            return;
+        }
+        Some("restore") => {
+            let (Some(store), Some(src)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: restore <store> <file> (dừng controller/console trước)");
+                std::process::exit(2);
+            };
+            restore_cli(store, src);
+            return;
+        }
+        _ => {}
+    }
     if args.get(1).map(String::as_str) == Some("console") {
         // console <store> [addr] [--tls|--http] — mặc định TLS tích hợp,
         // mặc định nghe localhost; HTTP chỉ loopback.
@@ -3371,7 +4056,7 @@ mod tests {
 
     #[test]
     fn console_status_empty_registry_is_honest() {
-        let json = console_status_json(None, None, 1_000).unwrap();
+        let json = console_status_json(None, None, None, 1_000).unwrap();
         assert!(json.contains("\"edges\":[]"), "{json}");
         assert!(json.contains("\"config_version\":0"), "{json}");
     }
@@ -3384,7 +4069,7 @@ mod tests {
             "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\t{fingerprint}\n#codes\nhub\tedge-2\t{code_hash}\t9999999999\n#config-version\n7\n"
         );
         let store = store.as_str();
-        let json = console_status_json(Some(store), None, 1_000).unwrap();
+        let json = console_status_json(Some(store), None, None, 1_000).unwrap();
         assert!(json.contains("\"site\":\"hub\""), "{json}");
         assert!(json.contains("\"overlay_ip\":\"10.77.0.1\""), "{json}");
         assert!(json.contains("\"config_version\":7"), "{json}");
@@ -3438,11 +4123,11 @@ mod tests {
         assert!(parse_seen("hub\tedge-1\t9990\t40\t2\nhub\tedge-1\t9991\t40\t2\n").is_err());
         // JSON trạng thái mang cảnh báo, file seen hỏng -> unknown, không bịa.
         let store = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#codes\n#config-version\n3\n";
-        let json =
-            console_status_json(Some(store), Some("hub\tedge-1\t9990\t200\t5\n"), now).unwrap();
+        let json = console_status_json(Some(store), Some("hub\tedge-1\t9990\t200\t5\n"), None, now)
+            .unwrap();
         assert!(json.contains("\"state\":\"degraded\""), "{json}");
         assert!(json.contains("\"rtt_ms\":200"), "{json}");
-        let json = console_status_json(Some(store), Some("hong\n"), now).unwrap();
+        let json = console_status_json(Some(store), Some("hong\n"), None, now).unwrap();
         assert!(json.contains("\"state\":\"unknown\""), "{json}");
         assert!(json.contains("\"last_seen_age_s\":null"), "{json}");
     }
@@ -3471,6 +4156,9 @@ mod tests {
             "Mất kết nối",
             "Đường đang chậm",
             "aria-live=\"assertive\"",
+            "Chất lượng đường 7 ngày qua",
+            "Chưa có số đo nào trong 7 ngày qua",
+            "lần đo",
         ] {
             assert!(html.contains(token), "console thiếu trợ năng: {token}");
         }
@@ -3882,5 +4570,142 @@ mod tests {
             read_bounded_line(&mut reader, 8192).unwrap().as_deref(),
             Some("PING\n")
         );
+    }
+
+    #[test]
+    fn history_parse_prune_and_sla_with_denominator() {
+        let now = 10_000_000u64;
+        let text = format!(
+            "{}\thub\tedge-1\twan-main\t40\t25\t2\n{}\thub\tedge-1\twan-main\t200\t-\t5\n{}\thub\tedge-1\twan-backup\t30\t10\t0\n{}\tbranch-a\tedge-2\t-\t20\t-\t30\n",
+            now - 3600,
+            now - 1800,
+            now - 900,
+            now - 60
+        );
+        let entries = parse_history(&text).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(render_history(&entries), text);
+        let json = sla_json(Some(&text), now);
+        // wan-main: 1/2 đạt = 50.0%, mẫu số hiện rõ; jitter chỉ tính mẫu có số.
+        assert!(
+            json.contains("\"samples\":2,\"ok_samples\":1,\"sla_percent\":50.0"),
+            "{json}"
+        );
+        assert!(json.contains("\"avg_rtt_ms\":120.0"), "{json}");
+        assert!(json.contains("\"avg_jitter_ms\":2.5"), "{json}");
+        assert!(json.contains("\"window_days\":7"), "{json}");
+        assert!(json.contains("\"history_unreadable\":false"), "{json}");
+        // Trống trung thực + hỏng không bịa số.
+        assert!(sla_json(None, now).contains("\"paths\":[]"));
+        let bad = sla_json(Some("hong\n"), now);
+        assert!(bad.contains("\"history_unreadable\":true"), "{bad}");
+        assert!(bad.contains("\"paths\":[]"), "{bad}");
+        // Dạng lạ/vượt trần bị từ chối.
+        for bad_text in [
+            "1\thub\tedge-1\twan\t040\t-\t0\n",
+            "1\thub\tedge-1\twan\t10001\t-\t0\n",
+            "1\thub\tedge-1\t../x\t40\t-\t0\n",
+            "1\thub\tedge-1\twan\t40\t-\t1001\n",
+        ] {
+            assert!(parse_history(bad_text).is_err(), "{bad_text}");
+        }
+        // Retention 30 ngày, tương lai xa bị loại, gộp mẫu dồn dập <10s.
+        let mk = |unix: u64, rtt: u32| HistoryEntry {
+            unix,
+            site: "hub".into(),
+            edge: "edge-1".into(),
+            path: "wan-main".into(),
+            rtt_ms: rtt,
+            jitter_x10: None,
+            loss_x10: 0,
+        };
+        let pruned = prune_history(
+            vec![
+                mk(now - HISTORY_RETENTION_S - 1, 10),
+                mk(now + 301, 10),
+                mk(now - 100, 10),
+                mk(now - 95, 99),
+                mk(now - 50, 20),
+            ],
+            now,
+        );
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned[0].rtt_ms, 99, "mẫu mới nhất trong 10s thắng");
+    }
+
+    #[test]
+    fn history_path_cap_per_edge() {
+        let dir = std::env::temp_dir().join(format!("sdwan-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("reg.tsv").to_string_lossy().to_string();
+        for i in 0..32 {
+            record_history(&store, "hub", "edge-1", &format!("wan-{i}"), 40, None, 0).unwrap();
+        }
+        assert!(
+            record_history(&store, "hub", "edge-1", "wan-32", 40, None, 0).is_err(),
+            "đường thứ 33 phải bị từ chối"
+        );
+        // Đường đã có và edge khác vẫn báo được.
+        assert!(record_history(&store, "hub", "edge-1", "wan-0", 41, None, 0).is_ok());
+        assert!(record_history(&store, "hub", "edge-2", "wan-32", 40, None, 0).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_roundtrip_tamper_and_whitelist() {
+        let dir = std::env::temp_dir().join(format!("sdwan-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("reg.tsv").to_string_lossy().to_string();
+        std::fs::write(
+            &store,
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#codes\n#config-version\n3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{store}.history.tsv"),
+            "100\thub\tedge-1\twan\t40\t25\t2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{store}.signing.key"),
+            format!("{}\n", "ab".repeat(32)),
+        )
+        .unwrap();
+        // DER nhị phân chứa byte không phải UTF-8 và cả dãy giả "\nEND ".
+        std::fs::write(format!("{store}.cert.der"), [0x30, 0x82, 0xff, 0xfe, b'\n']).unwrap();
+        std::fs::write(
+            format!("{store}.key.der"),
+            b"\xff\xfe\nEND khong-phai-dong-ket\n\x00\x01",
+        )
+        .unwrap();
+        let bytes = build_backup(&store).unwrap();
+        let members = parse_backup(&bytes).unwrap();
+        assert_eq!(members.len(), 5);
+        assert!(members.iter().any(|(n, _)| n == "signing-key"));
+        // Sửa một byte nội dung: checksum toàn gói bắt.
+        let mut tampered = bytes.clone();
+        let pos = tampered.windows(4).position(|w| w == b"hub\t").unwrap();
+        tampered[pos] = b'x';
+        assert!(parse_backup(&tampered).is_err());
+        // Tên ngoài danh sách trắng (đường dẫn traversal) bị từ chối dù
+        // checksum tự nhất quán.
+        let mut evil = b"SDWANLITE-BACKUP 1\ncreated 1\nversion 0.0.0\n".to_vec();
+        let content = b"registry-x";
+        evil.extend_from_slice(
+            format!("FILE ../evil {} {}\n", content.len(), sha256_hex(content)).as_bytes(),
+        );
+        evil.extend_from_slice(content);
+        evil.push(b'\n');
+        let sum = sha256_hex(&evil);
+        evil.extend_from_slice(format!("END {sum}\n").as_bytes());
+        assert!(parse_backup(&evil).is_err());
+        // Thiếu sổ đăng ký bị từ chối.
+        let mut no_reg = b"SDWANLITE-BACKUP 1\ncreated 1\nversion 0.0.0\n".to_vec();
+        let sum = sha256_hex(&no_reg);
+        no_reg.extend_from_slice(format!("END {sum}\n").as_bytes());
+        assert!(parse_backup(&no_reg).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

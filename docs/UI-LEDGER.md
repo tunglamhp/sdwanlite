@@ -59,3 +59,23 @@ tổng 391673 byte sau nén bảng màu.
 
 Chưa kiểm: trình đọc màn hình thật, điện thoại thật, người dùng thật;
 mắt người dùng cuối vẫn là cổng cuối.
+
+## Đợt lịch sử chất lượng đường (0.7.0, 2026-12-26)
+
+Ảnh chụp lại bằng Chromium headless trên máy lab từ console release
+thật: lab 3 chi nhánh (hub thông suốt 2 đường, branch-a đường đang
+chậm, branch-b mất kết nối), lịch sử đo lab 10 mẫu hub wan-main +
+10 mẫu branch-a wan-main + 1 mẫu wan-backup, tạo admin qua API thật,
+chụp dashboard toàn trang rồi đăng xuất chụp đăng nhập; desktop
+viewport 1280px + điện thoại 390px, sáng + tối, 8 ảnh tổng 785.682
+byte sau nén bảng màu. Không tràn ngang trang (scrollWidth 390 ở điện
+thoại), mục tiêu chạm <44px: 0.
+
+| # | Điểm kiểm | Kết quả | Đã sửa |
+|---|---|---|---|
+| 28 | Mục "Chất lượng đường 7 ngày qua" sau mục chi nhánh thật, trước dữ liệu mẫu: tỉ lệ kèm mẫu số (30,0% 3/10 lần đo), khoảng thời gian, trung bình trễ/chao đảo/mất gói, tiếng đời thường | Đạt, xem ảnh desktop sáng/tối; mép thẳng hàng, cột số căn phải tabular | — |
+| 29 | Bảng SLA 6 cột điện thoại 390px chữ bị bóp (branch-a vỡ dòng, tiêu đề cột vỡ từng chữ) | Đã sửa, chụp lại: bảng SLA tối thiểu 640px cuộn ngang trong khung như bảng chi nhánh thật, trang không tràn ngang; caption cuộn cùng bảng | table.sla min-width 640px ở màn hẹp |
+| 30 | Trạng thái trống/hỏng của SLA | Chưa có mẫu: "Chưa có số đo nào trong 7 ngày qua"; lịch sử hỏng: "Chưa đọc được lịch sử đo", không tỉ lệ thay thế; kiểm xác định bằng test controller + token trong console test | — |
+
+Chưa kiểm: trình đọc màn hình thật, điện thoại thật, người dùng thật;
+mắt người dùng cuối vẫn là cổng cuối.

@@ -22,7 +22,6 @@ use std::io::{Read, Write};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use sha2::{Digest, Sha256};
 
 pub const SESSION_COOKIE: &str = "sdwan_session";
 pub const SETUP_TTL_SECS: u64 = 3600;
@@ -78,9 +77,11 @@ pub fn now_unix() -> u64 {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// So sánh hằng-thời-gian cho băm token/mã thiết lập/CSRF.
@@ -307,7 +308,6 @@ pub fn save_accounts(store: &str, accounts: &[Account]) -> std::io::Result<()> {
 /// Khoá file cho mọi thay đổi tài khoản: hai tiến trình console không ghi
 /// đè lẫn nhau.
 pub fn accounts_lock(store: &str) -> std::io::Result<std::fs::File> {
-    use fs2::FileExt;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -316,7 +316,7 @@ pub fn accounts_lock(store: &str) -> std::io::Result<std::fs::File> {
         opts.mode(0o600);
     }
     let file = opts.open(format!("{}.lock", accounts_path(store)))?;
-    file.lock_exclusive()?;
+    file.lock()?;
     Ok(file)
 }
 

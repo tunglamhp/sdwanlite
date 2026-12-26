@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.6.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.7.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.6.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.7.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -97,6 +97,11 @@ Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUR
   trình duyệt cảnh báo; HTTP rõ chỉ nghe loopback khi chọn rõ. Chứng
   chỉ tự ký không đồng nghĩa an toàn khi mở thẳng ra Internet. Xem
   [docs/SECURITY.md](docs/SECURITY.md).
+- **Sao lưu/khôi phục có kiểm chứng** — `backup`/`verify-backup`/
+  `restore` qua truy cập file máy chủ: một file 0600 gồm sổ, tài khoản,
+  audit, lịch sử đo và khoá, manifest SHA-256 từng thành phần + checksum
+  toàn gói; khôi phục kiểm chứng trước/sau, ghi nguyên tử, lỗi thì quay
+  về trạng thái trước. Gói chứa khoá riêng nên phải giữ như khoá.
 - **Xoay/thu hồi khoá ký cấu hình** — edge giữ sổ neo tin cậy bền, chỉ
   nhận khoá mới qua tuyên bố do khoá cũ ký; khoá đã thu hồi bị từ chối
   kể cả rollback. Khôi phục admin duy nhất qua truy cập file máy chủ
@@ -105,7 +110,7 @@ Chi tiết số đo và giới hạn: [docs/LAB-MEASUREMENTS.md](docs/LAB-MEASUR
 
 ## Dùng thử nhanh (lab)
 
-Cần Rust (cargo). Mọi lệnh dưới đây chạy trên máy của bạn, không chạm mạng
+Cần Rust (cargo, bản ổn định từ 1.89 trở lên cho khoá file của thư viện chuẩn). Mọi lệnh dưới đây chạy trên máy của bạn, không chạm mạng
 thật.
 
 ```sh
@@ -133,14 +138,17 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.6.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.7.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    mạng site (LAN/MTU/DNS) trong gói ký số với health-check ngữ nghĩa và
    `wg0.conf` do edge sinh, console TLS tích hợp đăng nhập/phân quyền
    admin/chỉ xem + audit log, console dễ dùng + trợ năng, pentest lab nội
    bộ theo Rules of Engagement, cảnh báo chủ động trên console (mục
    "Cần chú ý": mất kết nối/đường đang chậm từ lần liên lạc xác thực và
-   số đo edge tự báo, tự cập nhật 30 giây, aria-live), rà advisory
+   số đo edge tự báo, tự cập nhật 30 giây, aria-live), lịch sử chất
+   lượng đường bền 30 ngày + báo cáo SLA 7 ngày kèm mẫu số trên console
+   (dữ liệu mẫu tách nhãn riêng), sao lưu/khôi phục controller một file
+   có manifest checksum + kiểm chứng trước/sau + rollback khi lỗi, rà advisory
    dependency bằng cargo audit (đã vá RUSTSEC-2026-0620, CI rà mỗi
    PR/push) + cross-build ARM64 trên CI, và overlay/QoS áp lên interface thật
    trong lab cách ly (network namespace: controller phát gói ký SITE,

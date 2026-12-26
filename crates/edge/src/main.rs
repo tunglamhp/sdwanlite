@@ -90,8 +90,8 @@ fn main() {
         }
         Some("report") => {
             // report <controller> <cert-sha256> <site> <edge> <identity_cert>
-            //   <identity_key> <rtt_ms> <loss_x10>
-            // Báo số đo đường gần nhất để console cảnh báo chủ động.
+            //   <identity_key> <rtt_ms> <loss_x10> [jitter_x10|-] [path]
+            // Báo số đo đường để console cảnh báo + lịch sử SLA.
             let (
                 Some(ctrl),
                 Some(pin),
@@ -112,13 +112,19 @@ fn main() {
                 args.get(9),
             )
             else {
-                eprintln!("dùng: report <controller> <cert-sha256> <site> <edge> <identity_cert> <identity_key> <rtt_ms> <loss_x10>");
+                eprintln!("dùng: report <controller> <cert-sha256> <site> <edge> <identity_cert> <identity_key> <rtt_ms> <loss_x10> [jitter_x10|-] [path]");
                 std::process::exit(2);
             };
             let valid = |v: &str, max: u64| parse_strict_u64(v).is_some_and(|n| n <= max);
-            if !valid(rtt, 10_000) || !valid(loss, 1_000) {
+            let jitter = args.get(10).map(String::as_str).unwrap_or("-");
+            let path = args.get(11).map(String::as_str).unwrap_or("-");
+            if !valid(rtt, 10_000)
+                || !valid(loss, 1_000)
+                || !(jitter == "-" || valid(jitter, 10_000))
+                || !(path == "-" || sdwan_core::valid_name(path))
+            {
                 eprintln!(
-                    "ERR rtt_ms 0..=10000, loss_x10 0..=1000 (mất gói % nhân 10), dạng số chuẩn"
+                    "ERR rtt_ms 0..=10000, loss_x10 0..=1000, jitter_x10 0..=10000 hoặc -, path là tên đường, dạng số chuẩn"
                 );
                 std::process::exit(2);
             }
@@ -127,7 +133,7 @@ fn main() {
                 pin,
                 cert,
                 ikey,
-                &format!("REPORT {site} {edge} {rtt} {loss}"),
+                &format!("REPORT {site} {edge} {rtt} {loss} {jitter} {path}"),
             );
             for line in &lines {
                 println!("{line}");
@@ -453,10 +459,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(end_entity.as_ref());
-        let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let actual: String = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         if actual.eq_ignore_ascii_case(&self.expected_sha256_hex) {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -982,7 +989,6 @@ fn trust_revoke(state_dir: &str, pubkey_hex: &str) {
 
 /// Khoá độc quyền giao dịch state: áp/rollback đồng thời bị tuần tự hoá.
 fn state_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use fs2::FileExt;
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -994,7 +1000,7 @@ fn state_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(dir.join(".lock"))?;
-    file.lock_exclusive()?;
+    file.lock()?;
     Ok(file)
 }
 
