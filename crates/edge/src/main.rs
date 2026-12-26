@@ -10,16 +10,24 @@
 //! - `sdwan-edge classify <udp|tcp> <port>` — phân loại ứng dụng 3 lớp.
 //! - `sdwan-edge health <age_s|none> <rx_delta> <tx_delta>` — sức khoẻ
 //!   tunnel; exit 0 khi healthy, khác 0 khi degraded/down.
+//! - `apply-config`/`apply-config-file`/`rollback`: gói ký số có thể chứa
+//!   mạng site (dòng SITE: LAN/MTU/DNS từng site); health-check ngữ nghĩa
+//!   (subnet/chồng lấn/AllowedIPs/peer khớp) qua trước khi commit, bản
+//!   dựng WireGuard đầy đủ ghi ở `<state_dir>/wg0.conf` (0600). Gói cũ
+//!   không SITE vẫn áp dạng overlay. Health fail = giữ nguyên bản đang
+//!   chạy lẫn wg0.conf.
+//! - `render-config-file <file> <site> <edge> <pubkey> <wgkey>` — kiểm chữ
+//!   ký + health ngữ nghĩa rồi in cấu hình WireGuard, không đổi trạng thái.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use sdwan_core::{
-    accepts_version, classify_app, evaluate_tunnel_health, render_qos_tc_script,
-    render_wireguard_config, rotation_statement, valid_signing_public_key_hex, verify_bytes_strict,
-    AppProtocol, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector, SignedConfig,
-    SlaProfile, TrafficClass, TrustAnchor, TunnelHealth,
+    accepts_version, classify_app, evaluate_tunnel_health, parse_site_line, render_qos_tc_script,
+    render_wireguard_with_site_networks, rotation_statement, valid_signing_public_key_hex,
+    verify_bytes_strict, AppProtocol, EdgeRecord, MetricsSmoother, Path, PathMetrics, PathSelector,
+    SignedConfig, SiteNetwork, SlaProfile, TrafficClass, TrustAnchor, TunnelHealth,
 };
 
 /// Trần kích thước gói cấu hình đọc từ file/state (chống cạn bộ nhớ).
@@ -168,6 +176,21 @@ fn main() {
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             apply_bundle(&lines, site, edge, pubkey, state, wgkey);
         }
+        Some("render-config-file") => {
+            // render-config-file <file> <site> <edge> <config_pubkey_hex> <wg_private_key_file>
+            let a: Vec<Option<&String>> = (2..=6).map(|i| args.get(i)).collect();
+            let [Some(file), Some(site), Some(edge), Some(pubkey), Some(wgkey)] = a[..] else {
+                eprintln!("dùng: render-config-file <file> <site> <edge> <config_pubkey_hex> <wg_private_key_file>");
+                std::process::exit(2);
+            };
+            let text = read_bounded_text(std::path::Path::new(file), MAX_BUNDLE_BYTES)
+                .unwrap_or_else(|e| {
+                    eprintln!("ERR không đọc được gói cấu hình (trần 256 KiB): {e}");
+                    std::process::exit(1);
+                });
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            render_config_file(&lines, site, edge, pubkey, wgkey);
+        }
         Some("trust-anchor") => {
             // trust-anchor <state_dir> <config_pubkey_hex> — ghim neo tin
             // cậy ban đầu (chỉ khi chưa có; đã có thì in trạng thái).
@@ -250,7 +273,7 @@ fn main() {
             health(age, rx, tx);
         }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
+            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | render-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
             std::process::exit(2);
         }
     }
@@ -599,6 +622,7 @@ fn wg_config(
         .to_string();
     tighten_key_file(private_key_file);
     let mut peers: Vec<EdgeRecord> = Vec::new();
+    let mut networks: Vec<(String, SiteNetwork)> = Vec::new();
     for line in controller_command(
         ctrl,
         pin,
@@ -620,20 +644,31 @@ fn wg_config(
                 },
                 cert_fingerprint: None,
             });
+        } else if f.first() == Some(&"SITE") {
+            match parse_site_line(&line) {
+                Some(entry) => networks.push(entry),
+                None => {
+                    eprintln!("ERR mạng site từ controller không hợp lệ: {line}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
-    let Some(me) = peers
-        .iter()
-        .find(|p| p.site == site && p.edge == edge)
-        .cloned()
-    else {
+    if !peers.iter().any(|p| p.site == site && p.edge == edge) {
         eprintln!("ERR edge chưa đăng ký hoặc không xác thực được với controller");
         std::process::exit(1);
-    };
-    print!(
-        "{}",
-        render_wireguard_config(&me, &peers, &private_key, 51820)
-    );
+    }
+    // Chưa khai mạng site: overlay như cũ. Đã khai: bản dựng site-to-site
+    // đầy đủ, thiếu/thừa/chồng LAN bị từ chối thay vì in cấu hình nửa vời.
+    match render_wireguard_with_site_networks(site, edge, &peers, &networks, &private_key, 51820) {
+        Some(rendered) => print!("{rendered}"),
+        None => {
+            eprintln!(
+                "ERR không dựng được cấu hình: mạng site thiếu/thừa/chồng LAN hoặc peer không khớp"
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Ghi nguyên tử một file: tmp duy nhất (pid + nano + đếm) tạo mới quyền
@@ -956,64 +991,66 @@ fn verified_bundle(
     Ok(cfg)
 }
 
-/// Kiểm tra sức khoẻ mức file (móc rõ ràng): toàn bộ PEER/CLASS hợp lệ,
-/// không trùng peer/IP, có chính edge này, khoá riêng đúng định dạng và
-/// sinh được cấu hình overlay. Chưa phải đo lưu lượng thật.
-/// SDWAN_HEALTH_FAIL=1 mô phỏng thất bại cho lab.
-fn health_check(cfg: &SignedConfig, wg_private_key_file: &str) -> bool {
+/// Health-check ngữ nghĩa mức file + sinh cấu hình WireGuard đầy đủ:
+/// đúng 3 lớp CLASS, peer khớp người nhận, khoá riêng khớp public key
+/// của chính edge trong gói, và `SignedConfig::render_wireguard` qua
+/// (subnet hợp lệ, LAN không chồng nhau/chồng overlay, SITE đủ/không
+/// thừa, AllowedIPs/endpoint/MTU/DNS trong bản dựng đúng gói). Gói cũ
+/// không SITE dựng overlay như trước. None = health fail: nơi gọi giữ
+/// nguyên bản đang chạy lẫn wg0.conf (rollback giao dịch).
+/// Chưa phải đo lưu lượng thật. SDWAN_HEALTH_FAIL=1 mô phỏng thất bại.
+fn health_render(cfg: &SignedConfig, wg_private_key_file: &str) -> Option<String> {
     if std::env::var("SDWAN_HEALTH_FAIL").as_deref() == Ok("1") {
-        return false;
+        return None;
     }
-    let mut peers: Vec<EdgeRecord> = Vec::new();
     let mut classes: Vec<&str> = Vec::new();
     for line in &cfg.lines {
         let f: Vec<&str> = line.split_whitespace().collect();
         match f.as_slice() {
             ["CLASS", name, ..] => classes.push(name),
-            ["PEER", s, e, key, ip, ep] => {
-                if peers.iter().any(|p: &EdgeRecord| {
-                    (&p.site, &p.edge) == (&s.to_string(), &e.to_string()) || p.overlay_ip == *ip
-                }) {
-                    return false;
-                }
-                peers.push(EdgeRecord {
-                    site: s.to_string(),
-                    edge: e.to_string(),
-                    public_key: key.to_string(),
-                    overlay_ip: ip.to_string(),
-                    endpoint: if *ep == "-" {
-                        None
-                    } else {
-                        Some(ep.to_string())
-                    },
-                    cert_fingerprint: None,
-                });
-            }
-            _ => return false,
+            ["PEER", ..] | ["SITE", ..] => {}
+            _ => return None,
         }
     }
     classes.sort_unstable();
     if classes != ["bulk", "business", "realtime"] {
-        return false;
+        return None;
     }
-    let Some(me) = peers
+    let peers = cfg.peer_records()?;
+    let me = peers
         .iter()
-        .find(|p| p.site == cfg.site && p.edge == cfg.edge)
-    else {
-        return false;
-    };
-    let Ok(private_key) = read_bounded_text(std::path::Path::new(wg_private_key_file), 4096) else {
-        return false;
-    };
+        .find(|p| p.site == cfg.site && p.edge == cfg.edge)?;
+    let private_key = read_bounded_text(std::path::Path::new(wg_private_key_file), 4096).ok()?;
     if !sdwan_core::valid_wireguard_public_key(private_key.trim()) {
-        return false;
+        return None;
     }
     // Khoá riêng phải khớp public key của chính edge trong gói.
     if derive_public_key(wg_private_key_file).as_deref() != Some(me.public_key.as_str()) {
-        return false;
+        return None;
     }
-    let rendered = render_wireguard_config(me, &peers, private_key.trim(), 51820);
-    rendered.contains("[Interface]")
+    cfg.render_wireguard(private_key.trim(), 51820)
+}
+
+/// Kiểm chữ ký + health ngữ nghĩa một gói trong file rồi in cấu hình
+/// WireGuard đầy đủ; không chạm trạng thái đang chạy.
+fn render_config_file(
+    lines: &[String],
+    site: &str,
+    edge: &str,
+    pinned_pubkey_hex: &str,
+    wg_private_key_file: &str,
+) {
+    let cfg = verified_bundle(lines, site, edge, pinned_pubkey_hex).unwrap_or_else(|e| {
+        eprintln!("ERR {e}");
+        std::process::exit(1);
+    });
+    match health_render(&cfg, wg_private_key_file) {
+        Some(rendered) => print!("{rendered}"),
+        None => {
+            eprintln!("ERR health-check ngữ nghĩa thất bại: mạng site/peer không khớp, không sinh cấu hình");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Mốc chống hạ cấp fail-closed: thư mục trống hẳn = 0; đã có bundle mà
@@ -1094,7 +1131,8 @@ fn apply_bundle(
     );
     write_atomic(&pending_path, &bundle_text)
         .unwrap_or_else(|e| fail(&format!("ghi pending: {e}")));
-    if !health_check(&cfg, wg_private_key_file) {
+    let rendered = health_render(&cfg, wg_private_key_file);
+    if rendered.is_none() {
         // Ghi mốc TRƯỚC khi gỡ pending, lỗi phải báo ra: gói xấu không
         // được phát lại kể cả khi crash đúng khe này.
         if let Err(e) = write_atomic(&dir.join("highest.version"), &format!("{}\n", cfg.version)) {
@@ -1117,6 +1155,12 @@ fn apply_bundle(
     // nhưng không bao giờ hạ cấp được; fetch phiên bản mới là thoát.
     write_atomic(&dir.join("highest.version"), &format!("{}\n", cfg.version))
         .unwrap_or_else(|e| fail(&format!("ghi mốc phiên bản: {e}")));
+    // Bản dựng WireGuard đầy đủ (chứa khoá riêng: state dir 0700, file
+    // 0600 qua write_atomic) ghi trước current: lỗi ghi thì bản đang
+    // chạy vẫn là current cũ, mốc đã lên nên fetch bản mới để thoát.
+    let rendered = rendered.expect("health_render đã qua ở trên");
+    write_atomic(&dir.join("wg0.conf"), &rendered)
+        .unwrap_or_else(|e| fail(&format!("ghi wg0.conf: {e}")));
     write_atomic(&current_path, &bundle_text)
         .unwrap_or_else(|e| fail(&format!("áp cấu hình: {e}")));
     let _ = std::fs::remove_file(&pending_path);
@@ -1186,8 +1230,13 @@ fn rollback(
         );
         std::process::exit(1);
     }
-    if !health_check(&cfg, wg_private_key_file) {
+    let Some(rendered) = health_render(&cfg, wg_private_key_file) else {
         eprintln!("ERR rollback bị từ chối: health-check bản trước thất bại");
+        std::process::exit(1);
+    };
+    // wg0.conf quay về bản dựng của gói trước cùng lúc với current.
+    if let Err(e) = write_atomic(&dir.join("wg0.conf"), &rendered) {
+        eprintln!("ERR rollback: ghi wg0.conf: {e}");
         std::process::exit(1);
     }
     if let Err(e) = write_atomic(&dir.join("current.bundle"), &prev) {
@@ -1452,5 +1501,72 @@ mod phase4_cli_tests {
         ] {
             assert_eq!(parse_strict_u64(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn health_render_site_network_semantics() {
+        // Khoá riêng lab cố định; public key suy ra tại chỗ cho peer mình.
+        let dir =
+            std::env::temp_dir().join(format!("sdwan-edge-health-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("wg.key");
+        std::fs::write(&key_file, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
+        let key_path = key_file.to_str().unwrap();
+        let my_pub = derive_public_key(key_path).unwrap();
+        let bundle = |site_lines: &[&str]| {
+            let mut lines = vec![
+                "CLASS realtime max_latency_ms=150".to_string(),
+                "CLASS business max_latency_ms=250".to_string(),
+                "CLASS bulk max_latency_ms=500".to_string(),
+            ];
+            lines.extend(site_lines.iter().map(|l| l.to_string()));
+            lines.push(format!("PEER hub edge-1 {my_pub} 10.77.0.1 -"));
+            lines.push(
+                "PEER branch edge-2 AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= 10.77.0.2 -"
+                    .to_string(),
+            );
+            SignedConfig {
+                version: 5,
+                site: "hub".to_string(),
+                edge: "edge-1".to_string(),
+                lines,
+            }
+        };
+        // Gói cũ không SITE: overlay, health qua.
+        let rendered = health_render(&bundle(&[]), key_path).unwrap();
+        assert!(
+            rendered.contains("AllowedIPs = 10.77.0.2/32\n"),
+            "{rendered}"
+        );
+        // Gói site đầy đủ: AllowedIPs kèm LAN peer, MTU/DNS của mình.
+        let rendered = health_render(
+            &bundle(&[
+                "SITE hub 192.168.50.0/24 1420 192.168.50.10",
+                "SITE branch 192.168.60.0/24 - -",
+            ]),
+            key_path,
+        )
+        .unwrap();
+        assert!(
+            rendered.contains("AllowedIPs = 10.77.0.2/32, 192.168.60.0/24"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("DNS = 192.168.50.10"), "{rendered}");
+        // Chồng LAN / thiếu SITE / SITE thừa: health fail (rollback).
+        for bad in [
+            vec![
+                "SITE hub 192.168.50.0/24 - -",
+                "SITE branch 192.168.50.128/25 - -",
+            ],
+            vec!["SITE hub 192.168.50.0/24 - -"],
+            vec![
+                "SITE hub 192.168.50.0/24 - -",
+                "SITE branch 192.168.60.0/24 - -",
+                "SITE ghost 192.168.70.0/24 - -",
+            ],
+        ] {
+            assert!(health_render(&bundle(&bad), key_path).is_none(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

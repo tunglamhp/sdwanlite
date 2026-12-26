@@ -9,7 +9,12 @@
 //! - `PEERS <site> <edge>` (edge đã đăng ký) -> các dòng PEER, kết thúc `END`
 //! - `POLICY` -> chính sách 3 lớp lưu lượng, kết thúc `END`
 //! - `CONFIG <site> <edge>` (mTLS như PEERS) -> gói cấu hình ký Ed25519:
-//!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + peer, dòng SIGNATURE, END.
+//!   phiên bản tăng đơn điệu bền, chính sách 3 lớp + mạng site (dòng SITE:
+//!   LAN/MTU/DNS từng site, khi đã khai) + peer, dòng SIGNATURE, END.
+//! - `set-site-network <store> <site> <lan_cidr> [mtu|-] [dns_csv|-]`,
+//!   `clear-site-network <store> <site>`, `list-site-networks <store>` ->
+//!   khai/xoá/liệt kê mạng LAN của site qua truy cập file máy chủ, có audit;
+//!   LAN chồng site khác/overlay/dải đặc biệt bị từ chối ngay khi khai.
 //! - `signing-pubkey <store>` -> in khoá công khai ký cấu hình để ghim ở edge.
 //! - `rotate-signing-key|revoke-signing-key|rollback-signing-key|
 //!   purge-previous-signing-key <store>` -> xoay/thu hồi khoá ký kèm tuyên
@@ -36,9 +41,10 @@ use sha2::{Digest, Sha256};
 mod auth;
 
 use sdwan_core::{
-    canonical_overlay_ip, hex_decode, hex_encode, rotation_statement, sign_bytes,
-    signing_public_key_hex, valid_cert_fingerprint, valid_endpoint, valid_name,
-    valid_wireguard_public_key, EdgeRecord, OverlayAllocator, SignedConfig,
+    canonical_overlay_ip, hex_decode, hex_encode, parse_site_line, render_site_line,
+    rotation_statement, sign_bytes, signing_public_key_hex, valid_cert_fingerprint, valid_endpoint,
+    valid_name, valid_wireguard_public_key, Cidr, EdgeRecord, OverlayAllocator, SignedConfig,
+    SiteNetwork, DEFAULT_WG_MTU,
 };
 
 /// Khoá mutex fail-closed: nếu mutex đã bị poison (một thread panic khi
@@ -129,8 +135,32 @@ struct PendingCode {
     expires_unix: u64,
 }
 
+/// Mạng LAN đã khai cho một site. MTU vắng mặt (`None`) nghĩa là edge
+/// dùng mặc định 1420; DNS rỗng nghĩa là không phát dòng DNS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiteNet {
+    lan: Cidr,
+    mtu: Option<u16>,
+    dns: Vec<std::net::Ipv4Addr>,
+}
+
+impl SiteNet {
+    fn network(&self) -> SiteNetwork {
+        SiteNetwork {
+            lan: self.lan,
+            mtu: self.mtu.unwrap_or(DEFAULT_WG_MTU),
+            dns: self.dns.clone(),
+        }
+    }
+
+    fn site_line(&self, site: &str) -> String {
+        render_site_line(site, self.lan, self.mtu, &self.dns)
+    }
+}
+
 struct Registry {
     edges: BTreeMap<(String, String), EdgeRecord>,
+    site_networks: BTreeMap<String, SiteNet>,
     codes: Vec<PendingCode>,
     allocator: OverlayAllocator,
     config_version: u64,
@@ -184,6 +214,7 @@ impl Registry {
     fn empty(store_path: &str) -> Self {
         Registry {
             edges: BTreeMap::new(),
+            site_networks: BTreeMap::new(),
             codes: Vec::new(),
             allocator: OverlayAllocator::default(),
             config_version: 0,
@@ -204,6 +235,7 @@ impl Registry {
         #[derive(PartialEq)]
         enum Section {
             Edges,
+            SiteNetworks,
             Codes,
             Version,
             Done,
@@ -236,8 +268,15 @@ impl Registry {
                 return Err(bad("dòng quá dài hoặc chứa CR"));
             }
             match line {
-                "#codes" => {
+                "#site-networks" => {
                     if section != Section::Edges {
+                        return Err(bad("mục #site-networks sai thứ tự/trùng"));
+                    }
+                    section = Section::SiteNetworks;
+                    continue;
+                }
+                "#codes" => {
+                    if section != Section::Edges && section != Section::SiteNetworks {
                         return Err(bad("mục #codes sai thứ tự/trùng"));
                     }
                     section = Section::Codes;
@@ -259,6 +298,35 @@ impl Registry {
                     section = Section::Done;
                 }
                 Section::Done => return Err(bad("nội dung thừa sau phiên bản cấu hình")),
+                Section::SiteNetworks => {
+                    // site \t lan_cidr \t mtu|- \t dns_csv|-
+                    // Cùng grammar/validate với dòng SITE của gói ký số;
+                    // LAN chồng site khác bị chặn ngay khi nạp (fail-closed).
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 4 {
+                        return Err(bad("mạng site cần 4 trường"));
+                    }
+                    let Some((site, network)) =
+                        parse_site_line(&format!("SITE {} {} {} {}", f[0], f[1], f[2], f[3]))
+                    else {
+                        return Err(bad("mạng site không hợp lệ (LAN/MTU/DNS)"));
+                    };
+                    if reg
+                        .site_networks
+                        .values()
+                        .any(|other| other.lan.overlaps(&network.lan))
+                    {
+                        return Err(bad("LAN của site chồng LAN site khác"));
+                    }
+                    let net = SiteNet {
+                        lan: network.lan,
+                        mtu: if f[2] == "-" { None } else { Some(network.mtu) },
+                        dns: network.dns,
+                    };
+                    if reg.site_networks.insert(site, net).is_some() {
+                        return Err(bad("trùng mạng cho cùng site"));
+                    }
+                }
                 Section::Codes => {
                     let f: Vec<&str> = line.split('\t').collect();
                     if f.len() != 4 {
@@ -370,6 +438,30 @@ impl Registry {
                 rec.cert_fingerprint.as_deref().unwrap_or("-")
             ));
         }
+        // Chỉ ghi mục mạng site khi đã khai: sổ chưa khai mạng site giữ
+        // nguyên định dạng cũ, bản controller trước vẫn đọc được.
+        if !self.site_networks.is_empty() {
+            text.push_str("#site-networks\n");
+            for (site, net) in &self.site_networks {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    site,
+                    net.lan,
+                    net.mtu
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    if net.dns.is_empty() {
+                        "-".to_string()
+                    } else {
+                        net.dns
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
+                ));
+            }
+        }
         text.push_str("#codes\n");
         for c in &self.codes {
             text.push_str(&format!(
@@ -379,6 +471,32 @@ impl Registry {
         }
         text.push_str(&format!("#config-version\n{}\n", self.config_version));
         write_atomic_secret(&self.store_path, text.as_bytes())
+    }
+
+    /// Khai/cập nhật mạng LAN của một site. LAN chồng LAN của site khác
+    /// bị từ chối (định tuyến site-to-site sẽ mơ hồ); validate từng mạng
+    /// (chồng overlay/dải đặc biệt/MTU/DNS) do nơi gọi kiểm trước bằng
+    /// cùng grammar dòng SITE. Khai trước khi edge đăng ký được phép.
+    fn set_site_network(&mut self, site: &str, net: SiteNet) -> Result<(), String> {
+        if !valid_name(site) {
+            return Err("ERR invalid-name".to_string());
+        }
+        if net.network().validate().is_err() {
+            return Err("ERR invalid-site-network".to_string());
+        }
+        if self
+            .site_networks
+            .iter()
+            .any(|(other, existing)| other != site && existing.lan.overlaps(&net.lan))
+        {
+            return Err("ERR site-network-overlap".to_string());
+        }
+        self.site_networks.insert(site.to_string(), net);
+        Ok(())
+    }
+
+    fn clear_site_network(&mut self, site: &str) -> bool {
+        self.site_networks.remove(site).is_some()
     }
 
     /// Kiểm tra và tiêu huỷ mã một lần cho đúng site/edge. Sai/hết hạn: giữ nguyên.
@@ -485,6 +603,7 @@ fn reload_locked(reg: &mut Registry) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let fresh = Registry::empty(&reg.store_path.clone());
             reg.edges = fresh.edges;
+            reg.site_networks = fresh.site_networks;
             reg.codes = fresh.codes;
             reg.allocator = fresh.allocator;
             reg.config_version = fresh.config_version;
@@ -498,6 +617,7 @@ fn reload_locked(reg: &mut Registry) -> bool {
     match Registry::parse(&text, &reg.store_path.clone()) {
         Ok(fresh) => {
             reg.edges = fresh.edges;
+            reg.site_networks = fresh.site_networks;
             reg.codes = fresh.codes;
             reg.allocator = fresh.allocator;
             reg.config_version = fresh.config_version;
@@ -619,6 +739,10 @@ fn handle(
                                     rec.overlay_ip,
                                     rec.endpoint.as_deref().unwrap_or("-")
                                 ));
+                            }
+                            for (site, net) in &reg.site_networks {
+                                out.push_str(&net.site_line(site));
+                                out.push('\n');
                             }
                             out.push_str("END\n");
                             out
@@ -994,6 +1118,13 @@ fn config_reply(
         "CLASS business max_latency_ms=250 max_jitter_ms=50 max_loss=0.02".to_string(),
         "CLASS bulk max_latency_ms=500 max_jitter_ms=100 max_loss=0.05".to_string(),
     ];
+    // Mạng site đã khai đi vào gói ký số (dòng SITE). Chưa khai site nào
+    // thì gói giữ nguyên dạng cũ không SITE (edge cũ/mới đều áp được);
+    // khai một phần thì edge health-check từ chối toàn phần thay vì áp
+    // nửa vời — quản trị viên khai đủ mọi site rồi phát lại.
+    for (site, net) in &reg.site_networks {
+        lines.push(net.site_line(site));
+    }
     for rec in reg.edges.values() {
         lines.push(format!(
             "PEER {} {} {} {} {}",
@@ -1275,6 +1406,75 @@ fn issue_code(store: &str, site: &str, edge: &str) {
     });
     reg.save().expect("persist issued code");
     println!("{code}");
+}
+
+/// Khai mạng LAN của site qua truy cập file máy chủ (như xoay khoá ký):
+/// audit fail-closed trước khi đổi sổ, ghi bền nguyên tử dưới khoá sổ.
+/// Tham số MTU/DNS vắng mặt hoặc `-` = không khai (MTU mặc định ở edge).
+fn set_site_network_cli(store: &str, site: &str, lan: &str, mtu: &str, dns: &str) {
+    let Some((_, network)) = parse_site_line(&format!("SITE {site} {lan} {mtu} {dns}")) else {
+        eprintln!("ERR mạng site không hợp lệ: cần LAN CIDR chuẩn không chồng overlay/dải đặc biệt, MTU 576..=9000 hoặc -, DNS IPv4 cách nhau dấu phẩy hoặc -");
+        std::process::exit(2);
+    };
+    require_audit_writable(store, "khai mạng site");
+    let _lock = store_lock(store).expect("lock store for set-site-network");
+    let mut reg = Registry::load(store);
+    let net = SiteNet {
+        lan: network.lan,
+        mtu: if mtu == "-" { None } else { Some(network.mtu) },
+        dns: network.dns,
+    };
+    if let Err(e) = reg.set_site_network(site, net) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    reg.save().expect("persist site network");
+    audit_checked_or_exit(store, "site_network_set", site);
+    println!("OK site-network {site} {lan}");
+    // Nhắc rõ điều kiện toàn phần để quản trị viên không tưởng đã áp một nửa.
+    let missing: Vec<&str> = reg
+        .edges
+        .values()
+        .map(|rec| rec.site.as_str())
+        .filter(|name| !reg.site_networks.contains_key(*name))
+        .collect();
+    if !missing.is_empty() {
+        let mut missing = missing;
+        missing.sort_unstable();
+        missing.dedup();
+        println!(
+            "Lưu ý: site chưa khai mạng LAN: {}. Gói cấu hình chỉ áp được khi mọi site đã khai đủ (hoặc xoá hết để về overlay).",
+            missing.join(", ")
+        );
+    }
+}
+
+fn clear_site_network_cli(store: &str, site: &str) {
+    if !valid_name(site) {
+        eprintln!("ERR invalid-name");
+        std::process::exit(2);
+    }
+    require_audit_writable(store, "xoá mạng site");
+    let _lock = store_lock(store).expect("lock store for clear-site-network");
+    let mut reg = Registry::load(store);
+    if !reg.clear_site_network(site) {
+        eprintln!("ERR site chưa khai mạng LAN");
+        std::process::exit(1);
+    }
+    reg.save().expect("persist cleared site network");
+    audit_checked_or_exit(store, "site_network_clear", site);
+    println!("OK cleared site-network {site}");
+}
+
+fn list_site_networks_cli(store: &str) {
+    let _lock = store_lock(store).expect("lock store for list-site-networks");
+    let reg = Registry::load(store);
+    if reg.site_networks.is_empty() {
+        println!("chưa khai mạng site nào (gói cấu hình dạng overlay)");
+    }
+    for (site, net) in &reg.site_networks {
+        println!("{}", net.site_line(site));
+    }
 }
 
 // ---- Console lab có đăng nhập/phân quyền --------------------------------
@@ -2791,6 +2991,36 @@ fn main() {
         );
         return;
     }
+    match args.get(1).map(String::as_str) {
+        Some("set-site-network") => {
+            let (Some(store), Some(site), Some(lan)) = (args.get(2), args.get(3), args.get(4))
+            else {
+                eprintln!("dùng: set-site-network <store> <site> <lan_cidr> [mtu|-] [dns_csv|-]");
+                std::process::exit(2);
+            };
+            let mtu = args.get(5).map(String::as_str).unwrap_or("-");
+            let dns = args.get(6).map(String::as_str).unwrap_or("-");
+            set_site_network_cli(store, site, lan, mtu, dns);
+            return;
+        }
+        Some("clear-site-network") => {
+            let (Some(store), Some(site)) = (args.get(2), args.get(3)) else {
+                eprintln!("dùng: clear-site-network <store> <site>");
+                std::process::exit(2);
+            };
+            clear_site_network_cli(store, site);
+            return;
+        }
+        Some("list-site-networks") => {
+            let Some(store) = args.get(2) else {
+                eprintln!("dùng: list-site-networks <store>");
+                std::process::exit(2);
+            };
+            list_site_networks_cli(store);
+            return;
+        }
+        _ => {}
+    }
     // Lệnh vận hành qua truy cập file máy chủ: xoay/thu hồi/rollback khoá
     // ký, khôi phục admin. Không lệnh nào nhận secret qua argv.
     match args.get(1).map(String::as_str) {
@@ -3315,6 +3545,73 @@ mod tests {
             read_console_head(&mut &dup[..], deadline, &mut set_timeout).err(),
             Some(400)
         );
+    }
+
+    #[test]
+    fn site_networks_registry_parse_save_and_overlap_rules() {
+        // Sổ cũ không có mục mạng site vẫn nạp được (tương thích ngược).
+        let old = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#codes\n#config-version\n3\n";
+        let reg = Registry::parse(old, "x.tsv").unwrap();
+        assert!(reg.site_networks.is_empty());
+        // Sổ có mạng site: nạp, dòng SITE phát hành đúng, lưu khứ hồi.
+        let with_sites = "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#site-networks\nhub\t192.168.50.0/24\t1420\t192.168.50.10\nbranch\t192.168.60.0/24\t-\t-\n#codes\n#config-version\n3\n";
+        let reg = Registry::parse(with_sites, "x.tsv").unwrap();
+        assert_eq!(reg.site_networks.len(), 2);
+        assert_eq!(
+            reg.site_networks["hub"].site_line("hub"),
+            "SITE hub 192.168.50.0/24 1420 192.168.50.10"
+        );
+        assert_eq!(
+            reg.site_networks["branch"].site_line("branch"),
+            "SITE branch 192.168.60.0/24 - -"
+        );
+        assert_eq!(reg.site_networks["branch"].network().mtu, DEFAULT_WG_MTU);
+        // LAN chồng nhau/trùng site/CIDR hỏng/mục sai thứ tự: fail-closed.
+        for (why, bad) in [
+            (
+                "chong LAN",
+                with_sites.replace("192.168.60.0/24", "192.168.50.128/25"),
+            ),
+            (
+                "trung site",
+                with_sites.replace("branch\t192.168.60.0/24", "hub\t192.168.60.0/24"),
+            ),
+            (
+                "cidr hong",
+                with_sites.replace("192.168.50.0/24", "192.168.50.1/24"),
+            ),
+            (
+                "chong overlay",
+                with_sites.replace("192.168.50.0/24", "10.77.5.0/24"),
+            ),
+            ("mtu hong", with_sites.replace("\t1420\t", "\t100\t")),
+            ("sai thu tu", with_sites.replace("#site-networks", "#codes")),
+        ] {
+            assert!(
+                Registry::parse(&bad, "x.tsv").is_err(),
+                "phải từ chối: {why}"
+            );
+        }
+        // Khai qua API: chồng LAN site khác bị từ chối, cập nhật chính
+        // site mình được, xoá rồi khai lại được.
+        let mut reg = Registry::parse(with_sites, "x.tsv").unwrap();
+        let overlap = SiteNet {
+            lan: Cidr::parse("192.168.60.128/25").unwrap(),
+            mtu: None,
+            dns: Vec::new(),
+        };
+        assert_eq!(
+            reg.set_site_network("hub", overlap),
+            Err("ERR site-network-overlap".to_string())
+        );
+        let updated = SiteNet {
+            lan: Cidr::parse("192.168.51.0/24").unwrap(),
+            mtu: Some(1400),
+            dns: Vec::new(),
+        };
+        assert!(reg.set_site_network("hub", updated).is_ok());
+        assert!(reg.clear_site_network("hub"));
+        assert!(!reg.clear_site_network("hub"));
     }
 
     #[test]

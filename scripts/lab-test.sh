@@ -78,6 +78,36 @@ STATE="$TMP/edge-state"
 OUT="$($EDGE apply-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$PUBKEY" "$STATE" "$TMP/wg.key")"
 echo "$OUT" | grep -q '^OK applied version '
 V1="$(awk '/^version/{print $2}' "$STATE/current.bundle")"
+# Gói cũ không mạng site: wg0.conf dạng overlay, quyền 0600, không MTU/DNS.
+grep -q 'AllowedIPs = 10.77.0.2/32$' "$STATE/wg0.conf"
+if grep -q '^MTU = ' "$STATE/wg0.conf"; then
+  echo "FAIL: gói overlay vẫn sinh MTU" >&2; exit 1
+fi
+test "$(stat -c %a "$STATE/wg0.conf")" = 600
+# --- Mạng site: khai LAN/MTU/DNS từng site qua file máy chủ, có audit ---
+CTRLBIN="./target/debug/sdwan-controller"
+# Khai sai bị từ chối ngay: chồng LAN site khác, CIDR hỏng, MTU/DNS sai,
+# LAN chồng overlay.
+$CTRLBIN set-site-network "$STORE" hub 192.168.50.0/24 1420 192.168.50.10 >/dev/null
+for bad in "branch-x 192.168.50.128/25 - -" "branch-x 192.168.60.1/24 - -" \
+           "branch-x 192.168.60.0/24 100 -" "branch-x 192.168.60.0/24 - 0.0.0.0" \
+           "branch-x 10.77.9.0/24 - -" "branch-x 127.0.0.0/8 - -"; do
+  # shellcheck disable=SC2086
+  if $CTRLBIN set-site-network "$STORE" $bad >/dev/null 2>&1; then
+    echo "FAIL: khai mạng site sai vẫn được: $bad" >&2; exit 1
+  fi
+done
+$CTRLBIN set-site-network "$STORE" branch-a 192.168.60.0/24 >/dev/null
+$CTRLBIN set-site-network "$STORE" branch-b 192.168.70.0/24 1400 - >/dev/null
+$CTRLBIN set-site-network "$STORE" branch-c 192.168.80.0/24 - 1.1.1.1 >/dev/null
+$CTRLBIN list-site-networks "$STORE" | grep -q '^SITE hub 192.168.50.0/24 1420 192.168.50.10$'
+grep -q 'site_network_set' "$STORE.audit.log"
+# wg-config qua PEERS nay dựng site-to-site đầy đủ.
+$EDGE wg-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/wg.key" "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/wg-site.conf"
+grep -q 'Address = 10.77.0.1/32' "$TMP/wg-site.conf"
+grep -q '^MTU = 1420$' "$TMP/wg-site.conf"
+grep -q '^DNS = 192.168.50.10$' "$TMP/wg-site.conf"
+grep -q 'AllowedIPs = 10.77.0.2/32, 192.168.60.0/24' "$TMP/wg-site.conf"
 # Lấy gói mới để thử các ca từ chối bằng file.
 $EDGE fetch-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/bundle2.txt"
 V2="$(awk '/^version/{print $2}' "$TMP/bundle2.txt")"
@@ -87,6 +117,17 @@ sed 's/10.77.0.2/10.77.0.99/' "$TMP/bundle2.txt" >"$TMP/bundle-tampered.txt"
 if $EDGE apply-config-file "$TMP/bundle-tampered.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
   echo "FAIL: gói bị sửa vẫn áp được" >&2; exit 1
 fi
+grep -q '^SITE branch-a 192.168.60.0/24 - -$' "$TMP/bundle2.txt"
+# Sửa LAN trong dòng SITE sau khi ký bị từ chối (chữ ký + render đều chặn).
+sed 's|192.168.60.0/24|10.0.0.0/8|' "$TMP/bundle2.txt" >"$TMP/bundle-site-tampered.txt"
+if $EDGE apply-config-file "$TMP/bundle-site-tampered.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói bị sửa dòng SITE vẫn áp được" >&2; exit 1
+fi
+if $EDGE render-config-file "$TMP/bundle-site-tampered.txt" hub edge-1 "$PUBKEY" "$TMP/wg.key" >/dev/null 2>&1; then
+  echo "FAIL: render gói bị sửa dòng SITE vẫn được" >&2; exit 1
+fi
+$EDGE render-config-file "$TMP/bundle2.txt" hub edge-1 "$PUBKEY" "$TMP/wg.key" >"$TMP/rendered2.conf"
+grep -q 'AllowedIPs = 10.77.0.2/32, 192.168.60.0/24' "$TMP/rendered2.conf"
 # Khoá ghim sai bị từ chối.
 WRONGKEY="$(printf 'ab%.0s' $(seq 32))"
 if $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$WRONGKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
@@ -98,6 +139,10 @@ if SDWAN_HEALTH_FAIL=1 $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$P
 fi
 grep -q 'rollback' "$TMP/health.err"
 test "$(awk '/^version/{print $2}' "$STATE/current.bundle")" = "$V1"
+# Health fail giữ nguyên wg0.conf đang chạy (vẫn overlay, chưa có MTU).
+if grep -q '^MTU = ' "$STATE/wg0.conf"; then
+  echo "FAIL: health fail vẫn ghi wg0.conf mới" >&2; exit 1
+fi
 # Hạ cấp/phát lại gói cũ bị từ chối (mốc đã lên V2 dù đã rollback).
 if $EDGE apply-config-file "$TMP/bundle2.txt" hub edge-1 "$PUBKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
   echo "FAIL: phát lại phiên bản cũ vẫn áp được" >&2; exit 1
@@ -106,8 +151,16 @@ fi
 OUT="$($EDGE apply-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$PUBKEY" "$STATE" "$TMP/wg.key")"
 V3="$(awk '/^version/{print $2}' "$STATE/current.bundle")"
 test "$V3" -gt "$V2"
+# Áp gói site thành công: wg0.conf đầy đủ LAN/MTU/DNS.
+grep -q '^MTU = 1420$' "$STATE/wg0.conf"
+grep -q '^DNS = 192.168.50.10$' "$STATE/wg0.conf"
+grep -q 'AllowedIPs = 10.77.0.2/32, 192.168.60.0/24' "$STATE/wg0.conf"
 OUT="$($EDGE rollback "$STATE" hub edge-1 "$PUBKEY" "$TMP/wg.key")"
 test "$OUT" = "OK rolled-back version $V1"
+# Rollback đưa wg0.conf về bản dựng overlay của gói trước.
+if grep -q '^MTU = ' "$STATE/wg0.conf"; then
+  echo "FAIL: rollback không đưa wg0.conf về bản trước" >&2; exit 1
+fi
 test "$(awk '/^version/{print $2}' "$STATE/current.bundle")" = "$V1"
 # Phiên bản tăng qua khởi động lại controller.
 kill $CTRL_PID; wait $CTRL_PID 2>/dev/null || true
@@ -200,6 +253,23 @@ $EDGE trust-status "$STATE" | grep -q "^$PUBKEY revoked"
 if $EDGE trust-revoke "$STATE" "$NEWKEY" 2>/dev/null; then
   echo "FAIL: thu hồi khoá active cuối cùng vẫn được" >&2; exit 1
 fi
+# Khai một phần (xoá mạng một site): gói ký vẫn phát nhưng health-check
+# ngữ nghĩa từ chối toàn phần, bản đang chạy + wg0.conf giữ nguyên.
+CUR_BEFORE="$(awk '/^version/{print $2}' "$STATE/current.bundle")"
+WG_BEFORE="$(sha256sum "$STATE/wg0.conf" | awk '{print $1}')"
+./target/debug/sdwan-controller clear-site-network "$STORE" branch-c >/dev/null
+grep -q 'site_network_clear' "$STORE.audit.log"
+$EDGE fetch-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" >"$TMP/bundle-partial.txt"
+if $EDGE apply-config-file "$TMP/bundle-partial.txt" hub edge-1 "$NEWKEY" "$STATE" "$TMP/wg.key" 2>/dev/null; then
+  echo "FAIL: gói mạng site một phần vẫn áp được" >&2; exit 1
+fi
+test "$(awk '/^version/{print $2}' "$STATE/current.bundle")" = "$CUR_BEFORE"
+test "$(sha256sum "$STATE/wg0.conf" | awk '{print $1}')" = "$WG_BEFORE"
+# Khai đủ lại thì áp gói mới thành công.
+./target/debug/sdwan-controller set-site-network "$STORE" branch-c 192.168.80.0/24 - 1.1.1.1 >/dev/null
+OUT="$($EDGE apply-config 127.0.0.1:$CTRL_PORT "$PIN" hub edge-1 "$TMP/hub.cert" "$TMP/hub.key" "$NEWKEY" "$STATE" "$TMP/wg.key")"
+echo "$OUT" | grep -q '^OK applied version '
+grep -q 'AllowedIPs = 10.77.0.2/32, 192.168.60.0/24' "$STATE/wg0.conf"
 # Xoay tiếp khi còn .prev bị chặn; purge xong mới xoay được (sổ phụ lab).
 STORE2="$TMP/reg2.tsv"
 KEY_A="$(./target/debug/sdwan-controller signing-pubkey "$STORE2")"

@@ -290,6 +290,9 @@ pub fn valid_wireguard_public_key(key: &str) -> bool {
                 | b'o'
                 | b's'
                 | b'w'
+                | b'0'
+                | b'4'
+                | b'8'
         )
 }
 
@@ -691,6 +694,244 @@ pub fn render_site_wireguard_config(
         out.push_str("PersistentKeepalive = 25\n");
     }
     Some(out)
+}
+
+/// MTU mặc định khi gói cấu hình không ghi MTU cho site (`-`).
+pub const DEFAULT_WG_MTU: u16 = 1420;
+
+/// Phân tích một dòng `SITE <site> <lan_cidr> <mtu|-> <dns_csv|->` của gói
+/// cấu hình ký số (cùng grammar ở phản hồi PEERS). Nghiêm ngặt dạng chuẩn:
+/// CIDR chuẩn, MTU thập phân chuẩn trong khoảng cho phép hoặc `-` (mặc
+/// định 1420), DNS là danh sách IPv4 chuẩn cách nhau dấu phẩy không khoảng
+/// trắng hoặc `-`. Mạng site phải qua `SiteNetwork::validate` (chặn LAN
+/// chồng overlay/dải đặc biệt/prefix quá nhỏ, DNS trùng/đặc biệt).
+pub fn parse_site_line(line: &str) -> Option<(String, SiteNetwork)> {
+    let f: Vec<&str> = line.split(' ').collect();
+    let ["SITE", site, lan, mtu, dns] = f.as_slice() else {
+        return None;
+    };
+    if !valid_name(site) {
+        return None;
+    }
+    let mtu = if *mtu == "-" {
+        DEFAULT_WG_MTU
+    } else {
+        if mtu.is_empty()
+            || mtu.len() > 4
+            || !mtu.bytes().all(|b| b.is_ascii_digit())
+            || (mtu.len() > 1 && mtu.starts_with('0'))
+        {
+            return None;
+        }
+        mtu.parse::<u16>().ok()?
+    };
+    let dns = if *dns == "-" {
+        Vec::new()
+    } else {
+        let mut out = Vec::new();
+        for item in dns.split(',') {
+            let ip: Ipv4Addr = item.parse().ok()?;
+            if ip.to_string() != item {
+                return None;
+            }
+            out.push(ip);
+        }
+        out
+    };
+    let network = SiteNetwork {
+        lan: Cidr::parse(lan)?,
+        mtu,
+        dns,
+    };
+    network.validate().ok()?;
+    Some((site.to_string(), network))
+}
+
+/// Dòng `SITE ...` chuẩn hoá để controller phát hành: MTU/DNS vắng mặt
+/// ghi `-` (edge dùng MTU mặc định, không dòng DNS).
+pub fn render_site_line(site: &str, lan: Cidr, mtu: Option<u16>, dns: &[Ipv4Addr]) -> String {
+    let mtu = mtu
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let dns = if dns.is_empty() {
+        "-".to_string()
+    } else {
+        dns.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("SITE {site} {lan} {mtu} {dns}")
+}
+
+/// Kiểm tra bản dựng WireGuard khớp đúng dữ liệu nguồn: địa chỉ/MTU/DNS/
+/// cổng nghe của chính mình và từng peer (khoá, AllowedIPs, endpoint,
+/// keepalive). Đây là lớp health-check ngữ nghĩa cuối: bản dựng lệch một
+/// trường so với gói đã ký đều bị từ chối thay vì áp lên interface.
+fn rendered_matches(
+    rendered: &str,
+    me: &EdgeRecord,
+    peers: &[EdgeRecord],
+    networks: &[(String, SiteNetwork)],
+    listen_port: u16,
+) -> bool {
+    let site_mode = !networks.is_empty();
+    let my_network = networks.iter().find(|(s, _)| s == &me.site);
+    let mut interface: Vec<&str> = Vec::new();
+    let mut peer_sections: Vec<Vec<&str>> = Vec::new();
+    let mut current: Option<&mut Vec<&str>> = None;
+    for line in rendered.lines() {
+        match line {
+            "[Interface]" => current = Some(&mut interface),
+            "[Peer]" => {
+                peer_sections.push(Vec::new());
+                current = peer_sections.last_mut();
+            }
+            _ => {
+                if let Some(section) = current.as_deref_mut() {
+                    section.push(line);
+                }
+            }
+        }
+    }
+    let has = |section: &[&str], want: String| section.iter().any(|l| *l == want);
+    let address = if site_mode {
+        format!("Address = {}/32", me.overlay_ip)
+    } else {
+        format!("Address = {}/16", me.overlay_ip)
+    };
+    if !has(&interface, address) || !has(&interface, format!("ListenPort = {listen_port}")) {
+        return false;
+    }
+    if site_mode {
+        let Some((_, network)) = my_network else {
+            return false;
+        };
+        if !has(&interface, format!("MTU = {}", network.mtu)) {
+            return false;
+        }
+        let dns_line = interface.iter().find(|l| l.starts_with("DNS = "));
+        if network.dns.is_empty() {
+            if dns_line.is_some() {
+                return false;
+            }
+        } else {
+            let want = format!(
+                "DNS = {}",
+                network
+                    .dns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if dns_line.copied() != Some(want.as_str()) {
+                return false;
+            }
+        }
+    } else if interface
+        .iter()
+        .any(|l| l.starts_with("MTU = ") || l.starts_with("DNS = "))
+    {
+        return false;
+    }
+    let others: Vec<&EdgeRecord> = peers
+        .iter()
+        .filter(|p| !(p.site == me.site && p.edge == me.edge))
+        .collect();
+    if peer_sections.len() != others.len() {
+        return false;
+    }
+    for peer in others {
+        let Some(section) = peer_sections
+            .iter()
+            .find(|s| has(s, format!("PublicKey = {}", peer.public_key)))
+        else {
+            return false;
+        };
+        let allowed = if site_mode {
+            let Some((_, network)) = networks.iter().find(|(s, _)| s == &peer.site) else {
+                return false;
+            };
+            format!("AllowedIPs = {}/32, {}", peer.overlay_ip, network.lan)
+        } else {
+            format!("AllowedIPs = {}/32", peer.overlay_ip)
+        };
+        if !has(section, allowed) || !has(section, "PersistentKeepalive = 25".to_string()) {
+            return false;
+        }
+        let endpoint_line = section.iter().find(|l| l.starts_with("Endpoint = "));
+        match (&peer.endpoint, endpoint_line) {
+            (Some(ep), Some(line)) if *line == format!("Endpoint = {ep}") => {}
+            (None, None) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Sinh cấu hình WireGuard đầy đủ cho một edge từ danh sách peer + mạng
+/// site đi kèm (đường tích hợp controller/edge thật, dùng chung cho gói
+/// ký số và phản hồi PEERS):
+/// - `networks` rỗng = gói cũ không có site network: dựng overlay như
+///   trước (tương thích ngược), vẫn validate mọi bản ghi peer.
+/// - `networks` không rỗng = chế độ site-to-site toàn phần: mọi site của
+///   mọi peer (kể cả chính mình) phải có đúng một mạng, không mạng thừa
+///   cho site không có peer, mỗi site đúng một edge (hai edge cùng site
+///   chung LAN sẽ làm AllowedIPs mơ hồ nên bị từ chối), LAN không chồng
+///   nhau/chồng overlay. Thiếu/thừa/chồng đều trả None để health-check
+///   từ chối và rollback giữ nguyên bản đang chạy.
+pub fn render_wireguard_with_site_networks(
+    site: &str,
+    edge: &str,
+    peers: &[EdgeRecord],
+    networks: &[(String, SiteNetwork)],
+    private_key: &str,
+    listen_port: u16,
+) -> Option<String> {
+    if listen_port == 0 || !valid_wireguard_public_key(private_key) || peers.is_empty() {
+        return None;
+    }
+    // Mọi bản ghi phải chuẩn và không trùng danh tính/overlay/khoá.
+    for (i, peer) in peers.iter().enumerate() {
+        if !valid_edge_record(peer) {
+            return None;
+        }
+        if peers[..i].iter().any(|p| {
+            (p.site == peer.site && p.edge == peer.edge)
+                || p.overlay_ip == peer.overlay_ip
+                || p.public_key == peer.public_key
+        }) {
+            return None;
+        }
+    }
+    let me = peers.iter().find(|p| p.site == site && p.edge == edge)?;
+    let rendered = if networks.is_empty() {
+        render_wireguard_config(me, peers, private_key, listen_port)
+    } else {
+        // Đúng một mạng cho mỗi site có peer, không thừa, không thiếu.
+        let mut peer_sites: Vec<&str> = peers.iter().map(|p| p.site.as_str()).collect();
+        peer_sites.sort_unstable();
+        if peer_sites.windows(2).any(|w| w[0] == w[1]) {
+            return None; // hai edge cùng site trong chế độ site network
+        }
+        let mut network_sites: Vec<&str> = networks.iter().map(|(s, _)| s.as_str()).collect();
+        network_sites.sort_unstable();
+        if network_sites.windows(2).any(|w| w[0] == w[1]) || network_sites != peer_sites {
+            return None;
+        }
+        let network_of = |name: &str| networks.iter().find(|(s, _)| s == name).map(|(_, n)| n);
+        let me_cfg = SiteConfig {
+            edge: me,
+            network: network_of(&me.site)?,
+        };
+        let peer_cfgs: Vec<SiteConfig> = peers
+            .iter()
+            .map(|p| network_of(&p.site).map(|network| SiteConfig { edge: p, network }))
+            .collect::<Option<Vec<_>>>()?;
+        render_site_wireguard_config(&me_cfg, &peer_cfgs, private_key, listen_port)?
+    };
+    rendered_matches(&rendered, me, peers, networks, listen_port).then_some(rendered)
 }
 
 /// Lớp lưu lượng của chính sách ứng dụng, khớp 3 SLA profile sẵn có.
@@ -1530,6 +1771,16 @@ mod tests {
         assert!(valid_wireguard_public_key(
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         ));
+        // Ký tự thứ 43 canonical gồm cả chữ số (chỉ số 52/56/60):
+        // khoá ngẫu nhiên thật kết thúc 0=/4=/8= phải được nhận.
+        for tail in ["0=", "4=", "8="] {
+            let key = format!("{}{tail}", "A".repeat(42));
+            assert!(valid_wireguard_public_key(&key), "{key}");
+        }
+        for tail in ["1=", "5=", "9=", "+=", "/="] {
+            let key = format!("{}{tail}", "A".repeat(42));
+            assert!(!valid_wireguard_public_key(&key), "{key}");
+        }
         assert!(!valid_wireguard_public_key("short="));
         assert!(!valid_wireguard_public_key(
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -1580,7 +1831,7 @@ pub struct SignedConfig {
     pub version: u64,
     pub site: String,
     pub edge: String,
-    /// Các dòng CLASS/PEER đã chuẩn hoá (thứ tự cố định do nơi phát hành xếp).
+    /// Các dòng CLASS/SITE/PEER đã chuẩn hoá (thứ tự cố định do nơi phát hành xếp).
     pub lines: Vec<String>,
 }
 
@@ -1628,7 +1879,7 @@ impl SignedConfig {
     }
 
     /// Phân tích gói nghiêm ngặt: đúng một version/site/edge theo thứ tự,
-    /// tên hợp lệ, phiên bản thập phân chuẩn, dòng CLASS/PEER đúng grammar,
+    /// tên hợp lệ, phiên bản thập phân chuẩn, dòng CLASS/SITE/PEER đúng grammar,
     /// không trùng lớp/peer/IP/khoá, IP overlay dạng chuẩn, endpoint chuẩn.
     /// Trần số dòng/độ dài dòng chặn gói phình bộ nhớ trước khi verify.
     pub fn parse(lines: &[String]) -> Option<SignedConfig> {
@@ -1661,6 +1912,7 @@ impl SignedConfig {
         let mut body = Vec::new();
         let mut classes: Vec<&str> = Vec::new();
         let mut peers: Vec<(&str, &str, &str, &str)> = Vec::new();
+        let mut sites: Vec<String> = Vec::new();
         for line in &lines[3..] {
             let f: Vec<&str> = line.split(' ').collect();
             if f.iter().any(|x| x.is_empty()) {
@@ -1702,6 +1954,19 @@ impl SignedConfig {
                     }
                     ok
                 }
+                ["SITE", ..] => {
+                    // Grammar + validate từng mạng site ngay ở parse;
+                    // quan hệ SITE<->PEER (thiếu/thừa/chồng LAN giữa các
+                    // site) là health-check ngữ nghĩa ở render_wireguard,
+                    // để gói ký sai quan hệ bị rollback thay vì áp một nửa.
+                    match parse_site_line(line) {
+                        Some((name, _)) if !sites.contains(&name) => {
+                            sites.push(name);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
                 _ => false,
             };
             if !ok {
@@ -1715,6 +1980,82 @@ impl SignedConfig {
             edge: edge.to_string(),
             lines: body,
         })
+    }
+
+    /// Danh sách peer trong gói, phân tích lại nghiêm ngặt (không tin
+    /// rằng gói chắc chắn đi qua `parse`: struct có thể dựng tay). Dòng
+    /// lạ ngoài CLASS/PEER/SITE, peer trùng danh tính/overlay/khoá hoặc
+    /// trường không chuẩn đều trả None.
+    pub fn peer_records(&self) -> Option<Vec<EdgeRecord>> {
+        let mut peers: Vec<EdgeRecord> = Vec::new();
+        for line in &self.lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f.as_slice() {
+                ["CLASS", ..] | ["SITE", ..] => {}
+                ["PEER", s, e, key, ip, ep] => {
+                    let record = EdgeRecord {
+                        site: s.to_string(),
+                        edge: e.to_string(),
+                        public_key: key.to_string(),
+                        overlay_ip: ip.to_string(),
+                        endpoint: if *ep == "-" {
+                            None
+                        } else {
+                            Some(ep.to_string())
+                        },
+                        cert_fingerprint: None,
+                    };
+                    if !valid_edge_record(&record)
+                        || peers.iter().any(|p: &EdgeRecord| {
+                            (p.site == record.site && p.edge == record.edge)
+                                || p.overlay_ip == record.overlay_ip
+                                || p.public_key == record.public_key
+                        })
+                    {
+                        return None;
+                    }
+                    peers.push(record);
+                }
+                _ => return None,
+            }
+        }
+        Some(peers)
+    }
+
+    /// Mạng site trong gói (dòng SITE), phân tích lại nghiêm ngặt như
+    /// `peer_records`. Gói cũ không có SITE trả danh sách rỗng (overlay).
+    pub fn site_networks(&self) -> Option<Vec<(String, SiteNetwork)>> {
+        let mut networks: Vec<(String, SiteNetwork)> = Vec::new();
+        for line in &self.lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f.as_slice() {
+                ["CLASS", ..] | ["PEER", ..] => {}
+                ["SITE", ..] => {
+                    let (name, network) = parse_site_line(line)?;
+                    if networks.iter().any(|(s, _)| s == &name) {
+                        return None;
+                    }
+                    networks.push((name, network));
+                }
+                _ => return None,
+            }
+        }
+        Some(networks)
+    }
+
+    /// Health-check ngữ nghĩa + sinh cấu hình WireGuard đầy đủ từ gói đã
+    /// kiểm chữ ký: peer khớp người nhận, subnet hợp lệ/không chồng lấn
+    /// nguy hiểm, AllowedIPs/endpoint/MTU/DNS trong bản dựng đúng gói.
+    /// None = health fail, nơi gọi phải rollback giữ nguyên bản đang chạy.
+    pub fn render_wireguard(&self, private_key: &str, listen_port: u16) -> Option<String> {
+        render_wireguard_with_site_networks(
+            &self.site,
+            &self.edge,
+            &self.peer_records()?,
+            &self.site_networks()?,
+            private_key,
+            listen_port,
+        )
     }
 }
 
@@ -2193,5 +2534,186 @@ mod signed_config_tests {
             let _ = canonical_overlay_ip(&junk);
             let _ = TrustAnchor::parse(&junk);
         }
+    }
+}
+
+#[cfg(test)]
+mod site_integration_tests {
+    use super::*;
+
+    const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const KEY_B: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    const KEY_C: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    fn bundle(site_lines: &[&str]) -> SignedConfig {
+        let mut lines = vec![
+            "CLASS realtime max_latency_ms=150".to_string(),
+            "CLASS business max_latency_ms=250".to_string(),
+            "CLASS bulk max_latency_ms=500".to_string(),
+        ];
+        lines.extend(site_lines.iter().map(|s| s.to_string()));
+        lines.push(format!("PEER hub edge-1 {KEY_A} 10.77.0.1 -"));
+        lines.push(format!(
+            "PEER branch edge-2 {KEY_B} 10.77.0.2 203.0.113.10:51820"
+        ));
+        SignedConfig {
+            version: 9,
+            site: "hub".to_string(),
+            edge: "edge-1".to_string(),
+            lines,
+        }
+    }
+
+    #[test]
+    fn legacy_bundle_without_site_renders_overlay() {
+        let cfg = bundle(&[]);
+        let rendered = cfg.render_wireguard(KEY_C, 51820).unwrap();
+        assert!(rendered.contains("Address = 10.77.0.1/16"), "{rendered}");
+        assert!(
+            rendered.contains("AllowedIPs = 10.77.0.2/32\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("MTU ="), "{rendered}");
+        // Parse khứ hồi gói cũ vẫn được (tương thích ngược).
+        let lines: Vec<String> = cfg
+            .canonical()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(SignedConfig::parse(&lines), Some(cfg));
+    }
+
+    #[test]
+    fn site_bundle_renders_full_site_config() {
+        let cfg = bundle(&[
+            "SITE hub 192.168.50.0/24 1420 192.168.50.10",
+            "SITE branch 192.168.60.0/24 - -",
+        ]);
+        let rendered = cfg.render_wireguard(KEY_C, 51820).unwrap();
+        assert!(rendered.contains("Address = 10.77.0.1/32"), "{rendered}");
+        assert!(rendered.contains("MTU = 1420"), "{rendered}");
+        assert!(rendered.contains("DNS = 192.168.50.10"), "{rendered}");
+        assert!(
+            rendered.contains("AllowedIPs = 10.77.0.2/32, 192.168.60.0/24"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Endpoint = 203.0.113.10:51820"),
+            "{rendered}"
+        );
+        // MTU/DNS vắng mặt ở phía branch: mặc định 1420, không dòng DNS.
+        let mut branch_cfg = cfg.clone();
+        branch_cfg.site = "branch".to_string();
+        branch_cfg.edge = "edge-2".to_string();
+        let rendered = branch_cfg.render_wireguard(KEY_C, 51820).unwrap();
+        assert!(rendered.contains("MTU = 1420"), "{rendered}");
+        assert!(!rendered.contains("DNS ="), "{rendered}");
+        assert!(
+            rendered.contains("AllowedIPs = 10.77.0.1/32, 192.168.50.0/24"),
+            "{rendered}"
+        );
+        // Parse khứ hồi gói có SITE.
+        let lines: Vec<String> = cfg
+            .canonical()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(SignedConfig::parse(&lines), Some(cfg));
+    }
+
+    #[test]
+    fn site_bundle_semantic_failures_are_rejected() {
+        // Thiếu mạng của một site peer (một phần) -> health fail.
+        assert!(bundle(&["SITE hub 192.168.50.0/24 - -"])
+            .render_wireguard(KEY_C, 51820)
+            .is_none());
+        // Mạng thừa cho site không có peer.
+        assert!(bundle(&[
+            "SITE hub 192.168.50.0/24 - -",
+            "SITE branch 192.168.60.0/24 - -",
+            "SITE ghost 192.168.70.0/24 - -",
+        ])
+        .render_wireguard(KEY_C, 51820)
+        .is_none());
+        // LAN hai site chồng nhau.
+        assert!(bundle(&[
+            "SITE hub 192.168.50.0/24 - -",
+            "SITE branch 192.168.50.128/25 - -",
+        ])
+        .render_wireguard(KEY_C, 51820)
+        .is_none());
+        // LAN chồng overlay / dải đặc biệt / MTU sai / DNS sai.
+        for bad in [
+            "SITE branch 10.77.9.0/24 - -",
+            "SITE branch 127.0.0.0/8 - -",
+            "SITE branch 0.0.0.0/0 - -",
+            "SITE branch 192.168.60.0/24 100 -",
+            "SITE branch 192.168.60.0/24 01420 -",
+            "SITE branch 192.168.60.0/24 - 0.0.0.0",
+            "SITE branch 192.168.60.0/24 - 1.1.1.1,1.1.1.1",
+            "SITE branch 192.168.60.1/24 - -",
+        ] {
+            assert!(
+                bundle(&["SITE hub 192.168.50.0/24 - -", bad])
+                    .render_wireguard(KEY_C, 51820)
+                    .is_none(),
+                "{bad}"
+            );
+        }
+        // Người nhận không có trong danh sách peer.
+        let mut cfg = bundle(&[
+            "SITE hub 192.168.50.0/24 - -",
+            "SITE branch 192.168.60.0/24 - -",
+        ]);
+        cfg.edge = "edge-9".to_string();
+        assert!(cfg.render_wireguard(KEY_C, 51820).is_none());
+        // Hai edge cùng site trong chế độ site network: AllowedIPs mơ hồ.
+        let mut cfg = bundle(&[
+            "SITE hub 192.168.50.0/24 - -",
+            "SITE branch 192.168.60.0/24 - -",
+        ]);
+        cfg.lines
+            .push(format!("PEER hub edge-3 {KEY_C} 10.77.0.3 -"));
+        assert!(cfg.render_wireguard(KEY_C, 51820).is_none());
+    }
+
+    #[test]
+    fn parse_rejects_bad_site_lines_and_tamper_breaks_signature() {
+        let base: Vec<String> = bundle(&[
+            "SITE hub 192.168.50.0/24 1420 192.168.50.10",
+            "SITE branch 192.168.60.0/24 - -",
+        ])
+        .canonical()
+        .lines()
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+        assert!(SignedConfig::parse(&base).is_some());
+        let mut dup = base.clone();
+        dup.push("SITE hub 192.168.99.0/24 - -".to_string());
+        assert!(SignedConfig::parse(&dup).is_none(), "trùng SITE");
+        for bad in [
+            "SITE branch 192.168.60.0/24",
+            "SITE branch 192.168.60.0/24 - - extra",
+            "SITE Branch 192.168.60.0/24 - -",
+            "SITE branch 192.168.60.0/33 - -",
+            "SITE branch 192.168.60.0/24 - 1.1.1.1, 8.8.8.8",
+        ] {
+            let mut lines = base.clone();
+            lines.push(bad.to_string());
+            assert!(SignedConfig::parse(&lines).is_none(), "{bad}");
+        }
+        // Sửa LAN sau khi ký: chữ ký không còn khớp.
+        let cfg = bundle(&[
+            "SITE hub 192.168.50.0/24 - -",
+            "SITE branch 192.168.60.0/24 - -",
+        ]);
+        let seed = [7u8; 32];
+        let sig = cfg.sign(&seed);
+        assert!(cfg.verify(&signing_public_key_hex(&seed), &sig));
+        let forged = bundle(&["SITE hub 192.168.50.0/24 - -", "SITE branch 10.0.0.0/8 - -"]);
+        assert!(!forged.verify(&signing_public_key_hex(&seed), &sig));
     }
 }

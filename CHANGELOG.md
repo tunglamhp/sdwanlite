@@ -3,6 +3,49 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.5.0] — lab preview (2026-12-26)
+
+Đợt tích hợp mạng site vào controller/edge thật, vẫn là bản lab, chưa
+pilot mạng thật, không tạo bản phát hành trong đợt này.
+
+Đã có, kèm bằng chứng:
+
+- Mạng site trong gói cấu hình ký số: quản trị viên khai LAN/MTU/DNS
+  từng site qua `set-site-network`/`clear-site-network`/
+  `list-site-networks` (truy cập file máy chủ, audit fail-closed, LAN
+  chồng site khác/overlay/dải đặc biệt bị từ chối ngay khi khai). Gói
+  ký mang dòng `SITE <site> <lan> <mtu|-> <dns|->` cùng endpoint peer;
+  edge kiểm chữ ký rồi health-check ngữ nghĩa toàn phần (subnet hợp lệ,
+  không chồng lấn nguy hiểm, SITE đủ/không thừa so với peer, AllowedIPs/
+  endpoint/MTU/DNS trong bản dựng đúng gói) trước khi commit, sinh
+  `wg0.conf` đầy đủ (0600) bằng bản dựng site-to-site của core. Health
+  fail giữ nguyên bản đang chạy lẫn `wg0.conf`; rollback đưa cả hai về
+  bản trước. Gói cũ không SITE vẫn áp dạng overlay (tương thích ngược);
+  khai một phần bị từ chối toàn phần thay vì áp nửa vời. Mỗi site một
+  edge trong chế độ mạng site (hai edge chung LAN bị từ chối vì
+  AllowedIPs mơ hồ). Bằng chứng: test core/controller/edge,
+  `scripts/lab-test.sh`, `scripts/pentest-lab.sh`.
+- Lab interface thật cách ly `scripts/lab-netns.sh` nay đi chính đường
+  tích hợp: controller release phát mã + gói ký SITE, hai edge enroll
+  mTLS + áp gói + sinh `wg0.conf`, interface wg0/route dựng nguyên văn
+  từ cấu hình đó (địa chỉ/MTU/AllowedIPs/endpoint/keepalive), DNS truy
+  vấn tới máy chủ ghi trong cấu hình. Lần chạy tích hợp trên máy vận
+  hành PASS 28/28 cả hai lần chạy; lần đầu: handshake tuổi 0,11 s, overlay ping mất 0% trung
+  bình 0,317 ms, LAN hai chiều mất 0% (1,065/1,165 ms), failover hội tụ
+  61 ms, handshake mới qua WAN dự phòng 104 ms, DNS qua tunnel 0,72 ms,
+  thoại RTT 399,83 ms → 0,58 ms dưới bulk bão hoà (mất 0,4% → 0%).
+  Khung vật lý lab (veth, NAT, gán fwmark, chuyển endpoint khi failover)
+  vẫn là giàn lab, ghi rõ trong script. Số đo: docs/LAB-MEASUREMENTS.md.
+- Sửa validator khoá WireGuard thiếu ký tự canonical thứ 43 là chữ số
+  (`0`/`4`/`8`): khoá ngẫu nhiên thật kết thúc các ký tự đó trước đây bị
+  từ chối đăng ký; có test hồi quy.
+- Dung lượng release+strip trên máy vận hành: edge 1.530.688 B,
+  controller 1.635.456 B. Ngân sách giữ nguyên edge tối đa 1.560.000 B,
+  controller tối đa 1.665.000 B.
+
+Chưa chứng minh: thiết bị/interface chi nhánh thật, NAT traversal
+Internet thật, nhiều edge chung một site, pilot mạng thật (vẫn BLOCK).
+
 ## [0.4.0] — lab preview (2026-12-26)
 
 Phase 4 mở rộng trong lab cách ly, vẫn là bản lab, chưa pilot mạng thật.
