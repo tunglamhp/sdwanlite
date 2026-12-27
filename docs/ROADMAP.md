@@ -189,6 +189,16 @@ bằng chứng đo được mới sang phase sau.
   JSON/seen/history/dòng SITE/tham số CLI edge, test 74 → 78.
   Chưa: tiến trình sổ mặc định/khác máy khi khôi phục, đo WAN/LAN
   thật, thiết bị thật, pilot BLOCK.
+- [x] Hardening lab sau 0.10.0 (0.11.0, lab, test + verify 9/9 +
+  pentest lab): audit log trần 4 MiB + một thế hệ xoay `.1` dưới khoá
+  file, vào gói sao lưu thành `audit-prev`, lab-test vòng khôi phục
+  audit-prev và gói cũ xoá `.1`; console trần 4 việc Argon2id đồng
+  thời, 429 busy khi đầy, pentest lab lũ đăng nhập song song; fuzz
+  parser sổ đăng ký/cookie/CIDR/hex/neo tin cậy/base64, hex và base64
+  siết dạng chuẩn duy nhất, test 78 → 87; tài liệu vận hành rollback
+  docs/OPERATIONS.md. Chưa: giữ audit dài hơn hai thế hệ trên đĩa
+  (sao lưu gói định kỳ thay thế), đo WAN/LAN thật, thiết bị thật,
+  pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

@@ -2673,6 +2673,7 @@ fn backup_members(store: &str) -> Vec<(&'static str, String)> {
         ("registry", store.to_string()),
         ("accounts", auth::accounts_path(store)),
         ("audit", auth::audit_path(store)),
+        ("audit-prev", auth::audit_prev_path(store)),
         ("seen", seen_path(store)),
         ("history", history_path(store)),
         ("signing-key", format!("{store}.signing.key")),
@@ -2698,6 +2699,11 @@ fn validate_backup_members(members: &[(String, Vec<u8>)]) -> Result<(), String> 
     }
     Registry::parse(text("registry", registry)?, "")
         .map_err(|_| "sổ đăng ký trong gói hỏng".to_string())?;
+    for name in ["audit", "audit-prev"] {
+        if let Some(b) = get(name) {
+            text(name, b).map_err(|_| format!("{name} trong gói hỏng"))?;
+        }
+    }
     if let Some(b) = get("accounts") {
         auth::parse_accounts(text("accounts", b)?)
             .map_err(|_| "file tài khoản trong gói hỏng".to_string())?;
@@ -2736,6 +2742,10 @@ fn build_backup(store: &str) -> Result<Vec<u8>, String> {
     let _lock = store_lock(store).map_err(|e| format!("không khoá được sổ: {e}"))?;
     let _alock =
         auth::accounts_lock(store).map_err(|e| format!("không khoá được tài khoản: {e}"))?;
+    // Giữ khoá audit khi đọc cặp audit/audit-prev: xoay/ghi audit giữa
+    // chừng không làm gói chứa hai thế hệ lệch nhau.
+    let _audit_lock =
+        auth::audit_lock(store).map_err(|e| format!("không khoá được audit log: {e}"))?;
     let mut members: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total: u64 = 0;
     for (name, path) in backup_members(store) {
@@ -3021,6 +3031,10 @@ fn restore_cli(store: &str, src: &str) {
     };
     let _lock = store_lock(store).expect("lock store for restore");
     let _alock = auth::accounts_lock(store).expect("lock accounts for restore");
+    // Khoá audit trong lúc chụp/ghi/kiểm chứng: ghi audit đồng thời
+    // không chen vào giữa cặp audit/audit-prev đang khôi phục. Nhả
+    // trước dòng audit controller_restore ở cuối (hàm ghi tự lấy khoá).
+    let audit_lock = auth::audit_lock(store).expect("lock audit for restore");
     let paths = backup_members(store);
     // Ảnh chụp trạng thái hiện tại để rollback khi bất kỳ bước nào lỗi.
     let mut snapshot: Vec<(String, Option<Vec<u8>>)> = Vec::new();
@@ -3090,6 +3104,7 @@ fn restore_cli(store: &str, src: &str) {
         }
         std::process::exit(1);
     }
+    drop(audit_lock);
     drop(_alock);
     drop(_lock);
     audit_checked_or_exit(store, "controller_restore", kind.label());
@@ -3477,6 +3492,9 @@ fn origin_matches_host(origin: Option<&str>, host: Option<&str>) -> bool {
 struct ConsoleCtx {
     store: String,
     auth: Mutex<auth::AuthState>,
+    /// Trần việc băm/kiểm mật khẩu Argon2id đồng thời (xem auth.rs):
+    /// đầy trần thì 429 ngay, không xếp hàng giữ thread/bộ nhớ.
+    password_work: auth::PasswordWorkLimit,
     /// Console đang phục vụ qua TLS tích hợp: cookie luôn mang Secure.
     tls: bool,
     /// Ép cookie Secure (khi đặt console sau reverse proxy TLS).
@@ -3488,6 +3506,18 @@ struct ConsoleCtx {
 }
 
 impl ConsoleCtx {
+    /// Đặt chỗ một việc mật khẩu Argon2id cho request này; guard giữ
+    /// tới hết thao tác băm/kiểm rồi tự nhả khi drop.
+    fn password_work(&self) -> Result<auth::PasswordWorkGuard<'_>, ConsoleReply> {
+        self.password_work.try_acquire().ok_or_else(|| {
+            error_reply(
+                429,
+                "busy",
+                "Hệ thống đang xử lý nhiều yêu cầu đăng nhập. Vui lòng chờ một lúc rồi thử lại.",
+            )
+        })
+    }
+
     fn secure_cookie(&self, head: &ConsoleHead) -> bool {
         self.tls
             || self.secure_cookie_env
@@ -3807,6 +3837,10 @@ fn console_dispatch(
             if let Err(reply) = validate_new_account(&username, &pw) {
                 return reply;
             }
+            let _password_work = match ctx.password_work() {
+                Ok(guard) => guard,
+                Err(reply) => return reply,
+            };
             let phc = match auth::hash_password(&pw) {
                 Ok(phc) => phc,
                 Err(_) => {
@@ -3889,6 +3923,10 @@ fn console_dispatch(
                     );
                 }
             }
+            let _password_work = match ctx.password_work() {
+                Ok(guard) => guard,
+                Err(reply) => return reply,
+            };
             let accounts = match auth::load_accounts(&ctx.store) {
                 Ok(accounts) => accounts,
                 Err(_) => {
@@ -4010,6 +4048,10 @@ fn console_dispatch(
                     );
                 }
             }
+            let _password_work = match ctx.password_work() {
+                Ok(guard) => guard,
+                Err(reply) => return reply,
+            };
             if !auth::verify_password(&current_pw, &account.phc) {
                 {
                     let Some(mut state) = lock_mutex(&ctx.auth) else {
@@ -4112,6 +4154,10 @@ fn console_dispatch(
             }
             let Some(role) = auth::Role::parse(&role_text) else {
                 return error_reply(400, "invalid-role", "Quyền tài khoản chưa hợp lệ.");
+            };
+            let _password_work = match ctx.password_work() {
+                Ok(guard) => guard,
+                Err(reply) => return reply,
             };
             let phc = match auth::hash_password(&pw) {
                 Ok(phc) => phc,
@@ -4236,6 +4282,10 @@ fn console_dispatch(
                     "Mật khẩu mới cần từ 10 đến 128 ký tự.",
                 );
             }
+            let _password_work = match ctx.password_work() {
+                Ok(guard) => guard,
+                Err(reply) => return reply,
+            };
             let phc = match auth::hash_password(&new_pw) {
                 Ok(phc) => phc,
                 Err(_) => {
@@ -4566,6 +4616,7 @@ fn run_console(store: &str, addr: &str, use_tls: bool) {
     let ctx = Arc::new(ConsoleCtx {
         store: store.to_string(),
         auth: Mutex::new(state),
+        password_work: auth::PasswordWorkLimit::new(auth::PASSWORD_WORK_MAX_CONCURRENT),
         tls: use_tls,
         secure_cookie_env: std::env::var("SDWAN_CONSOLE_SECURE_COOKIE")
             .map(|v| v == "1")
@@ -5170,6 +5221,7 @@ mod tests {
         let ctx = ConsoleCtx {
             store,
             auth: Mutex::new(state),
+            password_work: auth::PasswordWorkLimit::new(auth::PASSWORD_WORK_MAX_CONCURRENT),
             tls: false,
             secure_cookie_env: false,
             trust_proxy: false,
@@ -5763,5 +5815,148 @@ mod tests {
         assert!(!valid_backup_password("ngan"));
         assert!(valid_backup_password(pw));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_parse_fuzz_mutations_never_panic_and_roundtrip() {
+        // Fuzz xác định cho parser sổ đăng ký (edge/mạng site/mã chờ/
+        // phiên bản): không panic; sổ nhận được ghi lại rồi nạp lại
+        // phải cho đúng cùng một dạng chuẩn từng byte.
+        let seed = concat!(
+            "hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "branch\tedge-2\tAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\t10.77.0.2\t-\t-\n",
+            "#site-networks\n",
+            "hub\t192.168.50.0/24\t1420\t192.168.50.10\n",
+            "branch\t192.168.60.0/24\t-\t-\n",
+            "#codes\n",
+            "branch\tedge-3\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t9999999999\n",
+            "#config-version\n7\n"
+        );
+        assert!(Registry::parse(seed, "").is_ok(), "seed sổ phải parse được");
+        let dir =
+            std::env::temp_dir().join(format!("sdwan-registry-fuzz-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.tsv").to_string_lossy().to_string();
+        let path_b = dir.join("b.tsv").to_string_lossy().to_string();
+        let mut state: u64 = 0x9e61_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let mut bytes = seed.as_bytes().to_vec();
+            for _ in 0..(next() % 5) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 4 {
+                    0 => bytes[i] = b'!' + (next() % 90) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    2 => bytes.insert(i, b'\t'),
+                    _ => bytes.insert(i, b'\n'),
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(mut reg) = Registry::parse(&text, &path_a) {
+                reg.store_path = path_a.clone();
+                reg.save().unwrap();
+                let saved_a = std::fs::read(&path_a).unwrap();
+                let text_a = String::from_utf8(saved_a.clone()).unwrap();
+                let mut again =
+                    Registry::parse(&text_a, &path_b).expect("sổ vừa ghi phải nạp lại được");
+                again.store_path = path_b.clone();
+                again.save().unwrap();
+                assert_eq!(
+                    std::fs::read(&path_b).unwrap(),
+                    saved_a,
+                    "dạng chuẩn sổ không ổn định"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn console_login_busy_when_password_work_full() {
+        // Trần việc Argon2id đầy: đăng nhập bị từ chối 429 busy ngay,
+        // không chạy kiểm mật khẩu, không ghi audit login_fail và không
+        // tính vào khoá dò mật khẩu (thử lại sau khi nhả chỗ vẫn 401
+        // lỗi chung như thường).
+        let dir =
+            std::env::temp_dir().join(format!("sdwan-dispatch-busy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("reg.tsv").to_string_lossy().to_string();
+        let (state, _) = auth::AuthState::new(true, 3600, 5, 300);
+        let ctx = ConsoleCtx {
+            store: store.clone(),
+            auth: Mutex::new(state),
+            password_work: auth::PasswordWorkLimit::new(auth::PASSWORD_WORK_MAX_CONCURRENT),
+            tls: false,
+            secure_cookie_env: false,
+            trust_proxy: false,
+        };
+        let head = ConsoleHead {
+            method: "POST".to_string(),
+            path: "/api/login".to_string(),
+            host: Some("127.0.0.1".to_string()),
+            headers: std::collections::HashMap::new(),
+        };
+        let body = br#"{"username":"admin","password":"sai-mat-khau-dai"}"#;
+        let guards: Vec<_> = (0..auth::PASSWORD_WORK_MAX_CONCURRENT)
+            .map(|_| ctx.password_work.try_acquire().expect("đặt chỗ"))
+            .collect();
+        let (status, _, reply, _) = console_dispatch(&ctx, &head, body, "127.0.0.1");
+        assert_eq!(status, 429);
+        assert!(String::from_utf8_lossy(&reply).contains("busy"));
+        assert!(
+            !std::path::Path::new(&auth::audit_path(&store)).exists(),
+            "429 busy không được ghi audit login_fail"
+        );
+        drop(guards);
+        let (status, _, reply, _) = console_dispatch(&ctx, &head, body, "127.0.0.1");
+        assert_eq!(status, 401);
+        assert!(String::from_utf8_lossy(&reply).contains("invalid-credentials"));
+    }
+
+    #[test]
+    fn backup_package_carries_audit_prev_generation() {
+        // Thế hệ audit đã xoay nằm trong gói sao lưu như thành phần
+        // audit-prev; gói cũ không có thành phần này vẫn parse được
+        // (khôi phục sẽ xoá .1 cũ để về đúng trạng thái đã sao lưu).
+        let names: Vec<&str> = backup_members("").iter().map(|(n, _)| *n).collect();
+        assert!(names.contains(&"audit"));
+        assert!(names.contains(&"audit-prev"));
+        let reg = b"hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t-\t-\n#codes\n#config-version\n7\n";
+        let build = |members: &[(&str, &[u8])]| {
+            let mut pack = b"SDWANLITE-BACKUP 1\ncreated 1767225600\nversion 0.11.0\n".to_vec();
+            for (name, bytes) in members {
+                pack.extend_from_slice(
+                    format!("FILE {name} {} {}\n", bytes.len(), sha256_hex(bytes)).as_bytes(),
+                );
+                pack.extend_from_slice(bytes);
+                pack.push(b'\n');
+            }
+            let end = format!("END {}\n", sha256_hex(&pack));
+            pack.extend_from_slice(end.as_bytes());
+            pack
+        };
+        let with_prev = build(&[
+            ("registry", reg),
+            ("audit", b"1\tlogin_ok\tadmin\t-\tok\n"),
+            ("audit-prev", b"0\tlogin_fail\tadmin\t-\trejected\n"),
+        ]);
+        let members = parse_backup(&with_prev).expect("gói có audit-prev phải parse được");
+        assert!(members.iter().any(|(n, _)| n == "audit-prev"));
+        let without_prev = build(&[("registry", reg)]);
+        assert!(parse_backup(&without_prev).is_ok(), "gói cũ vẫn đọc được");
+        // audit-prev không phải UTF-8 bị từ chối ở validate ngữ nghĩa.
+        let bad_prev = build(&[("registry", reg), ("audit-prev", b"\xff\xfe")]);
+        assert!(parse_backup(&bad_prev).is_err());
     }
 }

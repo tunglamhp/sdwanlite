@@ -1385,6 +1385,11 @@ fn rollback(
     println!("OK rolled-back version {}", cfg.version);
 }
 
+/// Giải mã base64 dạng chuẩn duy nhất: padding `=` chỉ ở cuối cụm
+/// cuối (0, 1 hoặc 2 dấu), không `=` giữa chuỗi, bit thừa ở ký tự
+/// cuối trước padding phải bằng 0. Dạng không chuẩn của khoá riêng
+/// WireGuard bị từ chối thay vì lặng lẽ suy ra cùng khoá công khai
+/// từ một cách viết khác.
 fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         match c {
@@ -1397,21 +1402,36 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
         }
     };
     let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = bytes.iter().rev().take_while(|&&c| c == b'=').count();
+    if pad > 2 || bytes[..bytes.len() - pad].contains(&b'=') {
         return None;
     }
     let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+    let chunks: Vec<&[u8]> = bytes.chunks(4).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let chunk_pad = if idx + 1 == chunks.len() { pad } else { 0 };
         let mut acc: u32 = 0;
-        for &c in chunk {
+        for &c in chunk.iter() {
             acc = (acc << 6) | if c == b'=' { 0 } else { val(c)? };
         }
+        // Bit không mang dữ liệu ở ký tự cuối trước padding phải bằng 0
+        // (1 padding: 2 bit thừa; 2 padding: 4 bit thừa).
+        let spare_bits = match chunk_pad {
+            1 => (acc >> 6) & 0b11,
+            2 => (acc >> 12) & 0b1111,
+            _ => 0,
+        };
+        if spare_bits != 0 {
+            return None;
+        }
         out.push((acc >> 16) as u8);
-        if pad < 2 {
+        if chunk_pad < 2 {
             out.push((acc >> 8) as u8);
         }
-        if pad < 1 {
+        if chunk_pad < 1 {
             out.push(acc as u8);
         }
     }
@@ -1743,5 +1763,48 @@ mod phase4_cli_tests {
             assert!(health_render(&bundle(&bad), key_path).is_none(), "{bad:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b64_decode_canonical_only_and_fuzz_roundtrip() {
+        assert_eq!(
+            b64_decode("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").map(|v| v.len()),
+            Some(32)
+        );
+        assert_eq!(b64_decode("AA=="), Some(vec![0]));
+        assert_eq!(b64_decode("AAA="), Some(vec![0, 0]));
+        for bad in [
+            "", "A===", "AB==", "AAB=", "AA=A", "A=AA", "AAA", "AAAA====", "####",
+        ] {
+            assert_eq!(b64_decode(bad), None, "phải từ chối: {bad}");
+        }
+        let seed = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let mut state: u64 = 0xb64d_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let mut bytes = seed.as_bytes().to_vec();
+            for _ in 0..(next() % 5) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 3 {
+                    0 => bytes[i] = b'!' + (next() % 90) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    _ => bytes.insert(i, b'='),
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(raw) = b64_decode(&text) {
+                assert_eq!(b64_encode(&raw), text.as_ref());
+            }
+        }
     }
 }

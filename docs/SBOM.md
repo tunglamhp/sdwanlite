@@ -46,9 +46,9 @@ Tổng số package trong Cargo.lock: 70.
 | rustls | 0.23.49 | registry+https://github.com/rust-lang/crates.io-index | 4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f |
 | rustls-pki-types | 1.16.0 | registry+https://github.com/rust-lang/crates.io-index | 102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb |
 | rustls-webpki | 0.103.17 | registry+https://github.com/rust-lang/crates.io-index | e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5 |
-| sdwan-controller | 0.10.0 | workspace (mã của dự án) | — |
-| sdwan-core | 0.10.0 | workspace (mã của dự án) | — |
-| sdwan-edge | 0.10.0 | workspace (mã của dự án) | — |
+| sdwan-controller | 0.11.0 | workspace (mã của dự án) | — |
+| sdwan-core | 0.11.0 | workspace (mã của dự án) | — |
+| sdwan-edge | 0.11.0 | workspace (mã của dự án) | — |
 | semver | 1.0.28 | registry+https://github.com/rust-lang/crates.io-index | 8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd |
 | serde_core | 1.0.230 | registry+https://github.com/rust-lang/crates.io-index | 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28 |
 | serde_derive | 1.0.230 | registry+https://github.com/rust-lang/crates.io-index | b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e |

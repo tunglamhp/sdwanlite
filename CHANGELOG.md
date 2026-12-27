@@ -3,6 +3,49 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.11.0] — lab preview (2026-12-27)
+
+Đợt hardening lab sau 0.10.0: trần audit log, trần việc mật khẩu đồng
+thời ở console, fuzz parser còn lại, tài liệu vận hành rollback. Vẫn
+bản lab, pilot mạng thật vẫn BLOCK.
+
+- Audit log có trần và xoay: file hiện tại tối đa 4 MiB, một thế hệ
+  xoay `<store>.audit.log.1` 0600, tổng audit trên đĩa khoảng 8 MiB;
+  ghi/xoay dưới khoá file audit nên controller/console/lệnh file máy
+  chủ không mất dòng hay xoay chồng nhau. Xoay lỗi (ví dụ `.1` là thư
+  mục) là fail-closed: thao tác nhạy cảm bị từ chối ở bước kiểm tra
+  audit trước khi đổi trạng thái, file hiện tại còn nguyên. Thế hệ
+  xoay vào gói sao lưu thành thành phần `audit-prev` (đọc/ghi cặp
+  audit dưới cùng khoá); gói cũ không có thành phần này vẫn khôi phục
+  được và xoá `.1` cũ trên đĩa, gói có `audit-prev` khôi phục bằng
+  bản cũ bị từ chối fail-closed. Bằng chứng: test xoay/trần/quyền,
+  ghi đồng thời 8 luồng không xé dòng, gói sao lưu audit-prev,
+  lab-test vòng sao lưu/khôi phục audit-prev, pentest lab audit chạm
+  trần hai lần tổng vẫn bị chặn.
+- Giới hạn tài nguyên console: việc băm/kiểm mật khẩu Argon2id tối đa
+  4 việc đồng thời (mỗi việc khoảng 19 MiB tạm), vượt trần trả 429
+  `busy` ngay không xếp hàng, không ghi audit đăng nhập bại và không
+  tính vào khoá dò mật khẩu; áp cho thiết lập admin, đăng nhập, đổi
+  mật khẩu, tạo tài khoản và đặt lại mật khẩu. Trước đây 32 kết nối
+  console có thể giữ 32 lần kiểm mật khẩu cùng lúc. Bằng chứng: test
+  trần/nhả chỗ, test dispatch đăng nhập 429 khi đầy trần rồi 401 lỗi
+  chung sau khi nhả, pentest lab lũ 12 đăng nhập song song không 500
+  và console còn phục vụ.
+- Fuzz parser mở rộng (xác định theo hạt giống, không thêm
+  dependency): sổ đăng ký controller (edge/mạng site/mã chờ/phiên
+  bản, khứ hồi dạng chuẩn từng byte), cookie phiên, CIDR, hex, sổ
+  neo tin cậy, base64 khoá WireGuard ở edge. Hai parser siết dạng
+  chuẩn duy nhất theo bất biến khứ hồi: hex chỉ chữ thường (dạng hoa
+  và dấu cộng bị từ chối), base64 chỉ padding ở cuối cụm cuối và bit
+  thừa bằng 0. Tổng test tăng từ 78 lên 87.
+- Tài liệu vận hành rollback docs/OPERATIONS.md: sao lưu/kiểm chứng,
+  khôi phục controller từng bước, rollback khoá ký (xoay/quay lại/
+  purge/thu hồi một chiều), rollback cấu hình edge, mất admin, bảng
+  từ chối fail-closed thường gặp và kiểm chứng sau rollback.
+- Ngân sách dung lượng giữ nguyên (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B); số đo máy này edge 1.388.688 B, controller
+  1.604.376 B ở docs/LAB-MEASUREMENTS.md.
+
 ## [0.10.0] — lab preview (2026-12-27)
 
 Đợt hardening lab sau 0.9.0: phát hiện tiến trình bản cũ khi khôi
