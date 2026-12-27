@@ -3,6 +3,47 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.10.0] — lab preview (2026-12-27)
+
+Đợt hardening lab sau 0.9.0: phát hiện tiến trình bản cũ khi khôi
+phục, hồ sơ trình duyệt cũ/TLS fail-closed, đo đường dữ liệu lab thêm
+profile gói lớn, fuzz thêm parser. Vẫn bản lab, pilot mạng thật vẫn
+BLOCK.
+
+- Khôi phục khi tiến trình bản cũ đang chạy: sau khi lấy khoá độc
+  quyền flock cả hai vai, `restore` quét `/proc` tìm tiến trình vai
+  controller (`<addr> <store>`) hoặc console (`console <store>`) cùng
+  sổ mà flock không thấy được vì bản cũ (trước 0.9.0) không giữ khoá
+  đang chạy; thấy thì từ chối fail-closed kèm pid + hướng dẫn dừng,
+  audit `controller_restore_blocked`, chưa chạm thành phần nào. Lệnh
+  ngắn hạn cùng sổ (backup/restore/issue-code) và công cụ khác mở file
+  sổ không bị chặn oan. Giới hạn trung thực: chỉ thấy tiến trình cùng
+  máy có sổ ghi trong dòng lệnh; chạy bằng sổ mặc định không ghi trong
+  dòng lệnh, khác máy/container, hoặc dòng lệnh bị che vẫn phải dừng
+  thủ công. Bằng chứng: test matcher dòng lệnh, lab-test tiến trình
+  bản cũ giả lập bị chặn (sổ không lệch byte) rồi dừng → khôi phục.
+- Trình duyệt cũ/TLS: không hạ cấp TLS để chiều trình duyệt cũ.
+  Console giữ TLS 1.3 duy nhất + AES-128-GCM + X25519; hồ sơ thiếu
+  một khả năng bắt buộc (chỉ TLS 1.2, TLS 1.3 chỉ P-256, chỉ
+  ChaCha20-Poly1305, chỉ AES-256-GCM) đều bắt tay thất bại
+  fail-closed, console vẫn phục vụ bình thường sau các lần bắt tay
+  hỏng; đối chứng dương AES-128-GCM+X25519 bắt tay được. Yêu cầu tối
+  thiểu ghi rõ ở docs/SECURITY.md. Bằng chứng: pentest lab.
+- Đo đường dữ liệu lab thêm profile gói lớn: data-plane-lab nay đo
+  hai profile cố định 300 gói/chiều ở 100 gói/giây qua overlay
+  WireGuard thật trong namespace cách ly — payload 152 byte và 1200
+  byte (gần MTU overlay 1420 sau overhead, chưa phân mảnh trên veth)
+  — cùng cổng lab mất gói tối đa 1% và RTT trung bình dưới 50
+  mili-giây, kèm mẫu số từng chiều/profile. Vẫn là veth trong một máy
+  lab, không phải đo WAN/LAN thật. Số đo ở docs/LAB-MEASUREMENTS.md.
+- Fuzz thêm parser (xác định theo hạt giống, không thêm dependency):
+  gói sao lưu rõ, JSON phẳng của console, seen, history (controller),
+  dòng SITE (core), tham số CLI classify/health/strict-u64 (edge);
+  bất biến không panic và kết quả nhận được luôn dạng chuẩn/trong
+  trần. Tổng test tăng từ 74 lên 78.
+- Ngân sách dung lượng giữ nguyên (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B); số đo máy vận hành ở docs/LAB-MEASUREMENTS.md.
+
 ## [0.9.0] — lab preview (2026-12-27)
 
 Đợt khôi phục an toàn khi tiến trình đang chạy + đo đường dữ liệu lab

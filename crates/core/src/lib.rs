@@ -2605,6 +2605,48 @@ mod signed_config_tests {
 }
 
 #[cfg(test)]
+mod site_line_fuzz_tests {
+    use super::*;
+
+    #[test]
+    fn site_line_fuzz_mutations_never_panic_and_roundtrip() {
+        // Fuzz xác định theo hạt giống cho dòng SITE: không panic, và
+        // dòng nhận được luôn render lại thành dòng parse ra cùng mạng.
+        let seed = "SITE branch 192.168.60.0/24 1420 192.168.60.10,192.168.60.11";
+        assert!(parse_site_line(seed).is_some());
+        let mut state: u64 = 0x517e_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let mut bytes = seed.as_bytes().to_vec();
+            for _ in 0..(next() % 5) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 3 {
+                    0 => bytes[i] = b'!' + (next() % 90) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    _ => bytes.insert(i, b' '),
+                }
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            if let Some((site, network)) = parse_site_line(&line) {
+                let rendered =
+                    render_site_line(&site, network.lan, Some(network.mtu), &network.dns);
+                assert_eq!(parse_site_line(&rendered), Some((site, network)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod site_integration_tests {
     use super::*;
 

@@ -178,6 +178,17 @@ bằng chứng đo được mới sang phase sau.
   RTT/jitter/mất gói kèm mẫu số tách nhãn khỏi kênh điều khiển.
   Chưa: phát hiện tiến trình bản cũ đang chạy, đo WAN/LAN thật, thiết
   bị thật, pilot BLOCK.
+- [x] Hardening lab sau 0.9.0 (0.10.0, lab, test + verify 9/9 +
+  pentest lab + lab-netns): restore quét /proc chặn tiến trình
+  controller/console bản cũ cùng sổ (flock không thấy), lab-test giả
+  lập bản cũ bị chặn rồi dừng → khôi phục; hồ sơ TLS trình duyệt cũ
+  (TLS 1.2, chỉ P-256, chỉ ChaCha20, chỉ AES-256-GCM) bắt tay
+  fail-closed, không hạ cấp, console còn phục vụ sau bắt tay hỏng;
+  data-plane-lab thêm profile payload 1200 byte 300 gói/chiều qua
+  overlay WireGuard namespace cách ly; fuzz thêm parser gói sao lưu/
+  JSON/seen/history/dòng SITE/tham số CLI edge, test 74 → 78.
+  Chưa: tiến trình sổ mặc định/khác máy khi khôi phục, đo WAN/LAN
+  thật, thiết bị thật, pilot BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

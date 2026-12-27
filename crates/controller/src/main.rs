@@ -1093,9 +1093,14 @@ fn store_lock(store: &str) -> std::io::Result<std::fs::File> {
 // nửa chừng. Khoá file do nhân hệ điều hành giữ nên tiến trình chết
 // (kể cả crash/kill -9) tự nhả khoá, không còn pidfile cũ gây chặn oan;
 // dòng pid ghi trong file chỉ để vận hành viên tham khảo, có thể cũ.
-// Giới hạn trung thực: chỉ phát hiện tiến trình bản có cơ chế này
-// (0.9.0 trở đi) trên cùng máy/cùng hệ file hỗ trợ flock; tiến trình
-// bản cũ đang chạy vẫn phải dừng thủ công trước khi khôi phục.
+// Giới hạn trung thực: flock chỉ phát hiện tiến trình bản có cơ chế
+// này (0.9.0 trở đi) trên cùng máy/cùng hệ file hỗ trợ flock. Từ
+// 0.10.0 restore còn quét /proc tìm tiến trình vai controller/console
+// bản cũ (chưa có flock) cùng sổ theo dòng lệnh, fail-closed khi thấy;
+// quét này là lớp phòng thủ phụ, không thay flock: tiến trình chạy
+// bằng sổ mặc định không ghi trong dòng lệnh, khác máy/container, hoặc
+// dòng lệnh bị che vẫn không thấy được nên vận hành viên vẫn phải dừng
+// mọi controller/console cũ trước khi khôi phục.
 fn running_lock_path(store: &str, role: &str) -> String {
     format!("{store}.{role}.running.lock")
 }
@@ -1160,7 +1165,126 @@ fn try_acquire_restore_locks(store: &str) -> Result<Vec<std::fs::File>, String> 
             }
         }
     }
+    // Flock trống chưa đủ: tiến trình bản cũ (trước 0.9.0) không giữ
+    // flock nên vẫn có thể đang giữ trạng thái bộ nhớ cùng sổ. Quét
+    // /proc theo dòng lệnh; thấy vai controller/console cùng sổ thì
+    // từ chối fail-closed như khi flock bị giữ (khoá độc quyền vừa lấy
+    // được nhả khi `held` bị huỷ theo đường lỗi này).
+    if let Some((pid, role)) = find_legacy_running_role(store) {
+        return Err(format!(
+            "{role} đang chạy trên cùng sổ (tiến trình pid {pid} không giữ khoá đang chạy, \
+             có thể là bản cũ); dừng controller/console trước (Ctrl-C hoặc dừng dịch vụ), \
+             xác nhận tiến trình đã thoát rồi chạy lại restore; \
+             chưa thành phần nào bị chạm"
+        ));
+    }
     Ok(held)
+}
+
+/// Nhận diện dòng lệnh của vai chạy dài cùng sổ: `console <store> ...`
+/// hoặc `<addr> <store>` (controller không có lệnh con). Chỉ khớp khi
+/// token sổ đúng một biến thể đường dẫn của sổ đang khôi phục và token
+/// ngay trước là `console` hoặc một địa chỉ socket hợp lệ, để lệnh
+/// ngắn hạn (backup/restore/issue-code...) và công cụ khác mở file sổ
+/// không bị chặn oan.
+fn cmdline_looks_like_running_role(
+    tokens: &[String],
+    store_variants: &[String],
+) -> Option<&'static str> {
+    for pair in tokens.windows(2) {
+        if !store_variants.iter().any(|v| v == &pair[1]) {
+            continue;
+        }
+        if pair[0] == "console" {
+            return Some("console");
+        }
+        if pair[0].parse::<std::net::SocketAddr>().is_ok() {
+            return Some("controller");
+        }
+    }
+    None
+}
+
+/// Các biến thể đường dẫn của sổ để so với dòng lệnh tiến trình khác:
+/// nguyên văn, tuyệt đối hoá, và canonical (giải symlink thư mục cha
+/// khi file chưa tồn tại, ví dụ sổ vừa bị xoá trước khôi phục).
+fn store_path_variants(store: &str) -> Vec<String> {
+    let mut variants = vec![store.to_string()];
+    let mut push = |p: std::path::PathBuf| {
+        let s = p.to_string_lossy().into_owned();
+        if !variants.contains(&s) {
+            variants.push(s);
+        }
+    };
+    if let Ok(abs) = std::path::absolute(store) {
+        push(abs.clone());
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                push(canon_parent.join(name));
+            }
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(store) {
+        push(canon);
+    }
+    variants
+}
+
+/// Quét /proc tìm tiến trình vai controller/console cùng sổ mà flock
+/// không thấy (bản cũ). Chỉ Linux; nơi khác trả None và flock vẫn là
+/// cơ chế chính. Không đọc được /proc của tiến trình khác (quyền,
+/// tiến trình vừa thoát) thì bỏ qua tiến trình đó — đây là lớp phụ
+/// fail-closed khi thấy bằng chứng, không tự bịa bằng chứng khi mù.
+#[cfg(target_os = "linux")]
+fn find_legacy_running_role(store: &str) -> Option<(u32, &'static str)> {
+    let variants = store_path_variants(store);
+    let self_pid = std::process::id();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() || raw.len() > 64 * 1024 {
+            continue;
+        }
+        let tokens: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|t| !t.is_empty())
+            .map(|t| String::from_utf8_lossy(t).into_owned())
+            .collect();
+        // Token sổ trong dòng lệnh có thể là đường dẫn tương đối khác
+        // thư mục làm việc của tiến trình đó; chuẩn hoá thêm dạng
+        // tuyệt đối/canonical của từng token ứng viên trước khi khớp.
+        let mut expanded: Vec<String> = Vec::with_capacity(tokens.len());
+        for token in &tokens {
+            if variants.iter().any(|v| v == token)
+                || (token.contains('/')
+                    && store_path_variants(token)
+                        .iter()
+                        .any(|v| variants.contains(v)))
+            {
+                expanded.push(store.to_string());
+            } else {
+                expanded.push(token.clone());
+            }
+        }
+        if let Some(role) = cmdline_looks_like_running_role(&expanded, &variants) {
+            return Some((pid, role));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_legacy_running_role(_store: &str) -> Option<(u32, &'static str)> {
+    None
 }
 
 /// Đọc một dòng với trần cứng bộ nhớ: không bao giờ cấp phát quá limit+1.
@@ -4735,6 +4859,131 @@ mod tests {
         drop(b);
         assert!(try_acquire_restore_locks(&store).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_cmdline_matcher_only_flags_running_roles_same_store() {
+        let variants = vec!["/lab/reg.tsv".to_string(), "reg.tsv".to_string()];
+        let toks = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Controller bản cũ: <bin> <addr> <store>; console: <bin> console <store>.
+        assert_eq!(
+            cmdline_looks_like_running_role(
+                &toks(&["sdwan-controller", "127.0.0.1:51822", "/lab/reg.tsv"]),
+                &variants
+            ),
+            Some("controller")
+        );
+        assert_eq!(
+            cmdline_looks_like_running_role(
+                &toks(&["sdwan-controller", "console", "reg.tsv", "127.0.0.1:51823"]),
+                &variants
+            ),
+            Some("console")
+        );
+        // Lệnh ngắn hạn cùng sổ không chặn oan.
+        for args in [
+            vec!["sdwan-controller", "backup", "/lab/reg.tsv", "out.bin"],
+            vec!["sdwan-controller", "restore", "/lab/reg.tsv", "in.bin"],
+            vec![
+                "sdwan-controller",
+                "issue-code",
+                "/lab/reg.tsv",
+                "hub",
+                "e1",
+            ],
+            vec!["vim", "/lab/reg.tsv"],
+            vec!["grep", "hub", "/lab/reg.tsv"],
+        ] {
+            assert_eq!(
+                cmdline_looks_like_running_role(&toks(&args), &variants),
+                None,
+                "{args:?}"
+            );
+        }
+        // Sổ khác không chặn; addr hỏng không phải controller.
+        assert_eq!(
+            cmdline_looks_like_running_role(
+                &toks(&["sdwan-controller", "127.0.0.1:51822", "/lab/other.tsv"]),
+                &variants
+            ),
+            None
+        );
+        assert_eq!(
+            cmdline_looks_like_running_role(
+                &toks(&["sdwan-controller", "not-an-addr", "/lab/reg.tsv"]),
+                &variants
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parser_fuzz_mutations_never_panic() {
+        // Fuzz xác định theo hạt giống cho các parser đầu vào chưa có
+        // fuzz riêng: gói sao lưu rõ, JSON phẳng của console, seen và
+        // history. Bất biến: không panic; parse thành công thì kết quả
+        // vẫn trong trần và (seen/history) ghi lại rồi parse lại khớp.
+        let mut pack = b"SDWANLITE-BACKUP 1\ncreated 1767225600\nversion 0.9.0\n".to_vec();
+        let reg = b"hub\tedge-1\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\t10.77.0.1\t203.0.113.10:51820\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#codes\n#config-version\n7\n";
+        pack.extend_from_slice(
+            format!("FILE registry {} {}\n", reg.len(), sha256_hex(reg)).as_bytes(),
+        );
+        pack.extend_from_slice(reg);
+        pack.push(b'\n');
+        let end = format!("END {}\n", sha256_hex(&pack));
+        pack.extend_from_slice(end.as_bytes());
+        assert_eq!(
+            parse_backup(&pack).map(|m| m.len()),
+            Ok(1),
+            "seed pack must parse"
+        );
+
+        let seeds: Vec<Vec<u8>> = vec![
+            pack,
+            br#"{"username":"admin","password":"lab-pass-123","role":"viewer"}"#.to_vec(),
+            b"hub\tedge-1\t1767225600\t35\t12\tcontroller\nbranch\tedge-2\t1767225601\t-\t-\t-\n"
+                .to_vec(),
+            b"1767225600\thub\tedge-1\twan-main\t35\t120\t12\tedge\n1767225700\tbranch\tedge-2\t-\t40\t-\t0\tcontroller\n"
+                .to_vec(),
+        ];
+        let mut state: u64 = 0x0bad_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let seed = &seeds[(next() as usize) % seeds.len()];
+            let mut bytes = seed.clone();
+            for _ in 0..(next() % 6) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 4 {
+                    0 => bytes[i] = (next() % 256) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    2 => bytes.insert(i, b'\n'),
+                    _ => bytes.truncate(i),
+                }
+            }
+            if let Ok(members) = parse_backup(&bytes) {
+                assert!(members.len() <= backup_members("").len());
+                let total: usize = members.iter().map(|(_, b)| b.len()).sum();
+                assert!(total as u64 <= BACKUP_MAX_TOTAL_BYTES);
+            }
+            let _ = parse_json_body(&bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(seen) = parse_seen(&text) {
+                assert!(seen.len() <= SEEN_MAX_ENTRIES);
+            }
+            if let Ok(history) = parse_history(&text) {
+                assert!(history.len() <= HISTORY_MAX_ENTRIES);
+            }
+        }
     }
 
     #[test]

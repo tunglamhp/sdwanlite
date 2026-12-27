@@ -813,37 +813,43 @@ def data_plane_proof(lab):
     """
     section("1b. Data-plane lab measurement: UDP echo LAN<->LAN via wg0 "
             f"({DATA_PLANE_COUNT} pkt/direction @ {DATA_PLANE_PPS} pps, "
-            "152B payload, pre-NAT, no QoS/bulk)")
+            "152B + 1200B payload, pre-NAT, no QoS/bulk)")
     lab.start_server("hub-lan", ["udp-echo", str(DATA_PLANE_PORT)],
                      "data-plane-echo-hub")
     lab.start_server("branch-lan", ["udp-echo", str(DATA_PLANE_PORT)],
                      "data-plane-echo-branch")
     results = {}
-    for label, src_ns, dst_host in (
-            ("branch-lan->hub-lan", "branch-lan", HUB_LAN_HOST),
-            ("hub-lan->branch-lan", "hub-lan", BR_LAN_HOST)):
-        out = lab.helper(src_ns,
-                         ["voice-client", dst_host, str(DATA_PLANE_PORT),
-                          str(DATA_PLANE_COUNT), str(DATA_PLANE_PPS)],
-                         timeout=30).stdout.strip().splitlines()[-1]
-        v = json.loads(out)
-        results[label] = v
-        print(f"data-plane-lab {label}: sent={v['sent']} "
-              f"received={v['received']}/{v['sent']} "
-              f"loss={v['loss_pct']}% rtt_min={v['rtt_min_ms']}ms "
-              f"rtt_avg={v['rtt_avg_ms']}ms rtt_p50={v['rtt_p50_ms']}ms "
-              f"rtt_p95={v['rtt_p95_ms']}ms rtt_max={v['rtt_max_ms']}ms "
-              f"jitter={v['jitter_ms']}ms")
-        # Predeclared lab gate: at most 1% loss (<=3/300) and mean RTT
-        # under 50 ms on same-host veth; jitter is reported, not gated,
-        # because same-host scheduling noise dominates it.
-        check(f"data-plane-lab {label}: loss <=1% and avg RTT <50ms "
-              f"({v['received']}/{v['sent']} samples)",
-              v["received"] >= DATA_PLANE_COUNT * 99 // 100
-              and v["rtt_avg_ms"] is not None and v["rtt_avg_ms"] < 50
-              and v["jitter_ms"] is not None,
-              f"loss={v['loss_pct']}% avg={v['rtt_avg_ms']}ms "
-              f"p95={v['rtt_p95_ms']}ms jitter={v['jitter_ms']}ms")
+    # Two fixed profiles: small packet (152B, voice-like) and large
+    # packet (1200B payload, near the 1420 overlay MTU once UDP/IP and
+    # WireGuard overhead are added, still unfragmented on veth).
+    for payload_bytes, filler in ((152, 140), (1200, 1188)):
+        for label, src_ns, dst_host in (
+                ("branch-lan->hub-lan", "branch-lan", HUB_LAN_HOST),
+                ("hub-lan->branch-lan", "hub-lan", BR_LAN_HOST)):
+            key = f"{label} {payload_bytes}B"
+            out = lab.helper(src_ns,
+                             ["voice-client", dst_host, str(DATA_PLANE_PORT),
+                              str(DATA_PLANE_COUNT), str(DATA_PLANE_PPS),
+                              str(filler)],
+                             timeout=30).stdout.strip().splitlines()[-1]
+            v = json.loads(out)
+            results[key] = v
+            print(f"data-plane-lab {key}: sent={v['sent']} "
+                  f"received={v['received']}/{v['sent']} "
+                  f"loss={v['loss_pct']}% rtt_min={v['rtt_min_ms']}ms "
+                  f"rtt_avg={v['rtt_avg_ms']}ms rtt_p50={v['rtt_p50_ms']}ms "
+                  f"rtt_p95={v['rtt_p95_ms']}ms rtt_max={v['rtt_max_ms']}ms "
+                  f"jitter={v['jitter_ms']}ms")
+            # Predeclared lab gate: at most 1% loss (<=3/300) and mean
+            # RTT under 50 ms on same-host veth; jitter is reported,
+            # not gated, because same-host scheduling noise dominates.
+            check(f"data-plane-lab {key}: loss <=1% and avg RTT <50ms "
+                  f"({v['received']}/{v['sent']} samples)",
+                  v["received"] >= DATA_PLANE_COUNT * 99 // 100
+                  and v["rtt_avg_ms"] is not None and v["rtt_avg_ms"] < 50
+                  and v["jitter_ms"] is not None,
+                  f"loss={v['loss_pct']}% avg={v['rtt_avg_ms']}ms "
+                  f"p95={v['rtt_p95_ms']}ms jitter={v['jitter_ms']}ms")
     return results
 
 
@@ -1282,7 +1288,7 @@ def cmd_bulk_sender(host, port, duration, mbps, size):
     print(json.dumps({"bulk_sent_packets": sent}))
 
 
-def cmd_voice_client(host, port, count, pps):
+def cmd_voice_client(host, port, count, pps, filler=140):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setblocking(False)
     interval = 1.0 / pps
@@ -1294,7 +1300,7 @@ def cmd_voice_client(host, port, count, pps):
     while time.monotonic() < deadline:
         now = time.monotonic()
         if seq < count and now >= next_send:
-            payload = struct.pack("!Id", seq, now) + b"V" * 140
+            payload = struct.pack("!Id", seq, now) + b"V" * filler
             try:
                 s.sendto(payload, (host, port))
                 sent_at[seq] = now
@@ -1368,7 +1374,8 @@ if __name__ == "__main__":
         cmd_bulk_sender(rest[0], int(rest[1]), float(rest[2]),
                         float(rest[3]), int(rest[4]))
     elif cmd == "voice-client":
-        cmd_voice_client(rest[0], int(rest[1]), int(rest[2]), float(rest[3]))
+        cmd_voice_client(rest[0], int(rest[1]), int(rest[2]), float(rest[3]),
+                         int(rest[4]) if len(rest) > 4 else 140)
     else:
         print(f"unknown subcommand {cmd}", file=sys.stderr)
         sys.exit(2)

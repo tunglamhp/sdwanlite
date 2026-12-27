@@ -158,11 +158,16 @@
   điệp nêu vai đang chạy + hướng dẫn dừng rồi chạy lại, audit
   `controller_restore_blocked` (chỉ thêm dòng audit). Khởi động giữa
   khôi phục chờ khoá chia sẻ rồi mới nạp trạng thái đã khôi phục;
-  crash/kill tự nhả flock, không chặn oan vì file cũ. Giới hạn: chỉ
-  tiến trình bản 0.9.0 trở đi trên cùng máy/hệ file hỗ trợ flock;
-  tiến trình bản cũ đang chạy không bị phát hiện, vẫn phải dừng thủ
-  công trước khi khôi phục. Đo đường dữ liệu data-plane-lab là số đo
-  lab namespace cách ly (UDP echo LAN-LAN qua overlay WireGuard), tách
+  crash/kill tự nhả flock, không chặn oan vì file cũ. Từ 0.10.0,
+  sau khi lấy được khoá độc quyền, restore còn quét `/proc` tìm tiến
+  trình vai controller/console bản cũ cùng sổ theo dòng lệnh
+  (`<addr> <store>` / `console <store>`); thấy là fail-closed kèm pid
+  như trên, lệnh ngắn hạn cùng sổ không bị chặn oan. Giới hạn: quét
+  chỉ thấy tiến trình cùng máy có sổ ghi trong dòng lệnh; chạy bằng
+  sổ mặc định không ghi trong dòng lệnh, khác máy/container, hoặc
+  dòng lệnh bị che vẫn phải dừng thủ công trước khi khôi phục. Đo
+  đường dữ liệu data-plane-lab là số đo lab namespace cách ly (UDP
+  echo LAN-LAN qua overlay WireGuard, payload 152 + 1200 byte), tách
   nhãn khỏi kênh điều khiển MEASURE, không phải đo WAN thật.
 - Sao lưu mã hoá (0.8.0): gói mới bản 2 mã hoá AES-256-GCM (ring)
   toàn bộ gói rõ, khoá Argon2id m=64 MiB/t=3/p=1, muối/nonce ngẫu
@@ -176,11 +181,18 @@
   backup-encrypted/backup-plain-legacy. Không có đường khôi phục khi
   mất mật khẩu.
 - TLS 1.3 duy nhất từ 0.7.0 (bỏ TLS 1.2): kênh điều khiển hai đầu đều
-  của SDWANLITE; console cần trình duyệt hỗ trợ TLS 1.3. Pentest lab
-  kiểm TLS 1.2 bị từ chối. Từ 0.8.0 provider TLS thu hẹp: chỉ
-  AES-128-GCM-SHA256 + X25519 + xác minh ECDSA P-256/SHA-256, khoá
-  riêng nạp chỉ ECDSA (chứng chỉ SDWANLITE tự sinh đều ECDSA P-256);
-  console cần trình duyệt hiện đại hỗ trợ TLS 1.3/X25519/AES-GCM.
+  của SDWANLITE; console cần trình duyệt hỗ trợ TLS 1.3. Từ 0.8.0
+  provider TLS thu hẹp: chỉ AES-128-GCM-SHA256 + X25519 + xác minh
+  ECDSA P-256/SHA-256, khoá riêng nạp chỉ ECDSA (chứng chỉ SDWANLITE
+  tự sinh đều ECDSA P-256). Yêu cầu tối thiểu của trình duyệt mở
+  console: TLS 1.3 + X25519 + AES-128-GCM-SHA256 + ECDSA P-256.
+  Trình duyệt cũ thiếu một khả năng bắt buộc sẽ bắt tay thất bại
+  fail-closed — không có hạ cấp TLS, không trang lỗi qua kết nối chưa
+  bắt tay được; cách xử lý là dùng trình duyệt hiện đại, không nới
+  provider. Pentest lab kiểm bốn hồ sơ thiếu khả năng (chỉ TLS 1.2,
+  TLS 1.3 chỉ P-256, chỉ ChaCha20-Poly1305, chỉ AES-256-GCM) đều bị
+  từ chối, đối chứng dương AES-128-GCM+X25519 bắt tay được, và
+  console vẫn phục vụ sau các lần bắt tay hỏng.
 - Pentest lab nội bộ theo Rules of Engagement: docs/PENTEST-LAB.md +
   `scripts/pentest-lab.sh` (auth/session/CSRF/brute-force, mTLS giả
   mạo, gói cấu hình sửa/hạ cấp, cạn tài nguyên). Chưa thay pentest độc

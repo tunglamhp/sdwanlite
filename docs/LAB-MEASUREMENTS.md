@@ -379,3 +379,48 @@ Pilot mạng thật vẫn BLOCK.
 - Chưa chứng minh: phát hiện tiến trình bản cũ đang chạy, đo WAN/LAN
   thật, trình duyệt cũ không TLS 1.3/X25519/AES-GCM, thiết bị thật,
   pentest độc lập ngoài đội, pilot mạng thật vẫn BLOCK.
+
+## Hardening lab sau 0.9.0 (0.10.0, 2026-12-27, máy vận hành)
+
+- Khôi phục khi tiến trình bản cũ đang chạy: restore quét /proc sau
+  flock, lab-test chứng minh tiến trình giả lập bản cũ (không giữ
+  khoá đang chạy, dòng lệnh controller cùng sổ) bị chặn fail-closed
+  kèm pid (sổ không lệch byte, audit controller_restore_blocked),
+  dừng → khôi phục → enroll/report/đăng nhập còn chạy; test matcher
+  lệnh ngắn hạn cùng sổ không chặn oan. Giới hạn: sổ mặc định không
+  ghi trong dòng lệnh/khác máy/dòng lệnh bị che vẫn dừng thủ công.
+- Trình duyệt cũ/TLS: pentest lab chứng minh bốn hồ sơ thiếu khả
+  năng bắt buộc bị từ chối (chỉ TLS 1.2; TLS 1.3 chỉ P-256; chỉ
+  ChaCha20-Poly1305; chỉ AES-256-GCM), đối chứng dương
+  AES-128-GCM+X25519 bắt tay được, console còn phục vụ sau bắt tay
+  hỏng. Không hạ cấp TLS.
+- Đo đường dữ liệu lab hai profile (data-plane-lab, UDP echo 300
+  gói/chiều ở 100 gói/giây, LAN-LAN qua overlay WireGuard thật trong
+  namespace cách ly, trước NAT/QoS/tải nền): payload 152 byte
+  branch-lan→hub-lan nhận 300/300, mất gói 0%, RTT min 0,21 / trung
+  bình 0,61 / p50 0,37 / p95 3,00 / max 5,14 mili-giây, jitter 0,49
+  mili-giây; hub-lan→branch-lan nhận 300/300, mất gói 0%, RTT min
+  0,23 / trung bình 0,68 / p50 0,40 / p95 2,31 / max 5,62 mili-giây,
+  jitter 0,37 mili-giây. Payload 1200 byte branch-lan→hub-lan nhận
+  300/300, mất gói 0%, RTT min 0,17 / trung bình 0,49 / p50 0,28 /
+  p95 2,12 / max 3,36 mili-giây, jitter 0,43 mili-giây;
+  hub-lan→branch-lan nhận 300/300, mất gói 0%, RTT min 0,21 / trung
+  bình 0,73 / p50 0,68 / p95 1,60 / max 4,01 mili-giây, jitter 0,30
+  mili-giây. Đây là veth trong một máy lab, tách nhãn khỏi kênh điều
+  khiển MEASURE và số edge tự báo; không phải đo WAN/LAN thật, không
+  chạm/quét mạng thật.
+- Fuzz thêm parser xác định theo hạt giống (gói sao lưu rõ, JSON
+  phẳng console, seen, history, dòng SITE, tham số CLI edge), không
+  thêm dependency.
+- Test: 78/78 (controller 37 + core 36 + edge 5), verify 9/9 PASS
+  (gồm lab đầu-cuối chặn tiến trình bản cũ), pentest lab hệ thống
+  58/58 + console 29/29, lab network namespace PASS 32/32 (failover
+  hội tụ 51 mili-giây, thoại QoS 401,31 → 0,84 mili-giây), cargo
+  audit sạch 0 lỗ hổng/70 dependency.
+- Dung lượng release+strip: edge 1.385.592 B (không đổi so 0.9.0,
+  ngân sách 1.560.000 B), controller 1.587.200 → 1.596.880 B (ngân
+  sách 1.665.000 B, còn dư 68.120 B), ngân sách không nới. SBOM giữ
+  70 package.
+- Chưa chứng minh: tiến trình sổ mặc định/khác máy khi khôi phục, đo
+  WAN/LAN thật, trình duyệt thật ngoài hồ sơ TLS giả lập, thiết bị
+  thật, pentest độc lập ngoài đội, pilot mạng thật vẫn BLOCK.
