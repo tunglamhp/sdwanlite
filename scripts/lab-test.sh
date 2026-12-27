@@ -798,6 +798,22 @@ grep -q 'controller_restore_blocked.*blocked-running' "$STORE.audit.log"
 kill $CONSOLE2_PID; wait $CONSOLE2_PID 2>/dev/null || true
 CONSOLE2_PID=""
 echo "restore blocked while console running lab ok"
+# Tiến trình bản cũ giả lập: không giữ khoá đang chạy (flock trống)
+# nhưng dòng lệnh đúng dạng controller cùng sổ (<addr> <store>) thì
+# restore vẫn bị chặn fail-closed qua quét /proc, sổ không đổi.
+python3 -c 'import time; time.sleep(30)' "127.0.0.1:$CTRL_PORT" "$STORE" &
+LEGACY_PID=$!
+sleep 0.5
+if SDWAN_BACKUP_PASSWORD='LAB-backup-pass-123' $CTRLBIN restore "$STORE" "$TMP/backup.bin" >"$TMP/restore-legacy.out" 2>&1; then
+  echo "FAIL: restore khi tiến trình bản cũ cùng sổ đang chạy vẫn được" >&2; exit 1
+fi
+grep -q 'bản cũ' "$TMP/restore-legacy.out"
+grep -q "pid $LEGACY_PID" "$TMP/restore-legacy.out"
+grep -q 'dừng controller/console' "$TMP/restore-legacy.out"
+test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
+grep -q 'controller_restore_blocked.*blocked-running' "$STORE.audit.log"
+kill $LEGACY_PID; wait $LEGACY_PID 2>/dev/null || true
+echo "restore blocked while legacy process running lab ok"
 echo hong >"$STORE"
 rm "$STORE.auth.tsv" "$STORE.history.tsv" "$STORE.signing.key"
 echo "rac-khong-duoc-con" >>"$STORE.audit.log"

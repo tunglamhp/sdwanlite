@@ -1643,6 +1643,42 @@ mod phase4_cli_tests {
     }
 
     #[test]
+    fn cli_arg_parsers_fuzz_never_panic_and_stay_canonical() {
+        // Fuzz xác định theo hạt giống cho parser tham số CLI của edge:
+        // không panic, và giá trị nhận được luôn ghi lại đúng dạng chuẩn.
+        let seeds = ["udp", "5060", "none", "180", "0", "65535", "tcp", "100000"];
+        let mut state: u64 = 0x5eed_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let mut text = seeds[(next() as usize) % seeds.len()].to_string();
+            for _ in 0..(next() % 4) {
+                if text.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % text.len();
+                match next() % 3 {
+                    0 => text
+                        .replace_range(i..=i, &((b'!' + (next() % 90) as u8) as char).to_string()),
+                    1 => {
+                        text.remove(i);
+                    }
+                    _ => text.insert(i, (b'0' + (next() % 10) as u8) as char),
+                }
+            }
+            if let Some(n) = parse_strict_u64(&text) {
+                assert_eq!(n.to_string(), text);
+            }
+            let _ = parse_classify_args(&text, &text);
+            let _ = parse_health_args(&text, &text, &text);
+        }
+    }
+
+    #[test]
     fn health_render_site_network_semantics() {
         // Khoá riêng lab cố định; public key suy ra tại chỗ cho peer mình.
         let dir =
