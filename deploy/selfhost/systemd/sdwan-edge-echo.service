@@ -1,0 +1,31 @@
+[Unit]
+Description=SDWANLITE edge UDP echo for path measurement (self-host lab, optional)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=sdwanlite-edge
+Group=sdwanlite-edge
+EnvironmentFile=/etc/sdwanlite/edge.env
+ExecStart=/opt/sdwanlite/bin/sdwan-edge echo ${ECHO_ADDR}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

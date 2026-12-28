@@ -1,0 +1,29 @@
+[Unit]
+Description=SDWANLITE edge apply signed config (self-host lab, one-shot)
+After=network-online.target
+Wants=network-online.target
+OnSuccess=sdwan-edge-interface.service
+
+[Service]
+Type=oneshot
+User=sdwanlite-edge
+Group=sdwanlite-edge
+EnvironmentFile=/etc/sdwanlite/edge.env
+ExecStart=/opt/sdwanlite/bin/sdwan-edge apply-config ${CONTROLLER} ${CERT_SHA256_PIN} ${SITE} ${EDGE} /var/lib/sdwanlite/edge/identity.cert /var/lib/sdwanlite/edge/identity.key ${CONFIG_PUBKEY} /var/lib/sdwanlite/edge/state /var/lib/sdwanlite/edge/wg.key
+StateDirectory=sdwanlite/edge sdwanlite/edge/state
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native

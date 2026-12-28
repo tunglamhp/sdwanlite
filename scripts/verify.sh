@@ -18,7 +18,7 @@ echo "== 4/9 quét secret trong cây nguồn"
 if grep -RInE --exclude-dir=target \
   -e 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' \
   -e '(password|passwd|secret|token)[[:space:]]*=[[:space:]]*"[^"]{8,}"' \
-  crates docs assets README.md CHANGELOG.md scripts | grep -v 'LAB-'; then
+  crates docs assets deploy README.md CHANGELOG.md scripts | grep -v 'LAB-'; then
   echo "FAIL: nghi secret trong cây nguồn" >&2
   exit 1
 fi
@@ -28,7 +28,7 @@ echo "== 5/9 quét tuyên bố vượt bằng chứng"
 if grep -RInE --exclude-dir=target \
   -e 'production[- ]ready' -e 'zero[- ]error' -e 'không bao giờ lỗi' \
   -e 'hoàn hảo tuyệt đối' \
-  crates docs assets README.md CHANGELOG.md | grep -v 'SECURITY.md'; then
+  crates docs assets deploy README.md CHANGELOG.md | grep -v 'SECURITY.md'; then
   echo "FAIL: tuyên bố vượt bằng chứng trong docs/code" >&2
   exit 1
 fi
@@ -49,7 +49,7 @@ echo "== 7/9 quét nội dung công khai: chỉ giới thiệu SDWANLITE"
 if grep -RInEi --exclude-dir=target \
   -e 'cisco|fortinet|aruba|velocloud|prisma|palo alto|meraki|draytek' \
   -e 'mikrotik|lauren tan|pstack|học từ|bài học từ' \
-  crates docs assets README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
+  crates docs assets deploy README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
   echo "FAIL: nội dung công khai nhắc nguồn/hãng bên ngoài" >&2
   exit 1
 fi
@@ -59,7 +59,7 @@ echo "ok: nội dung công khai chỉ về SDWANLITE"
 PRIVATE_PATTERN='commercia[l]|thương mạ[i]|trả ph[í]|product-tier[s]|multi-tenan[t]|gói fre[e]|bản fre[e]|bảng gi[á]|giá bá[n]'
 if grep -RInEi --exclude-dir=target --exclude-dir=screenshots \
   -e "$PRIVATE_PATTERN" \
-  crates docs assets README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
+  crates docs assets deploy README.md CHANGELOG.md scripts | grep -v 'verify.sh'; then
   echo "FAIL: cây công khai chứa nội dung thuộc phạm vi riêng tư" >&2
   exit 1
 fi
@@ -128,7 +128,8 @@ echo "ok: ngân sách dung lượng (kiểm âm bắt đúng file vượt ngân 
 # SBOM phải khớp Cargo.lock (dependency đổi mà SBOM cũ là FAIL).
 bash scripts/sbom.sh --check
 
-echo "== 9/9 lab đầu-cuối"
+echo "== 9/9 lab đầu-cuối + gói tự host"
+bash scripts/selfhost-check.sh
 bash scripts/lab-test.sh
 
 echo "VERIFY PASS (9/9)"

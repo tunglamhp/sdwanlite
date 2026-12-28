@@ -1,0 +1,33 @@
+[Unit]
+Description=SDWANLITE controller (self-host lab)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=sdwanlite-ctrl
+Group=sdwanlite-ctrl
+EnvironmentFile=/etc/sdwanlite/controller.env
+ExecStart=/opt/sdwanlite/bin/sdwan-controller ${CONTROLLER_ADDR} /var/lib/sdwanlite/controller/registry.tsv
+Restart=on-failure
+RestartSec=5
+StateDirectory=sdwanlite/controller
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

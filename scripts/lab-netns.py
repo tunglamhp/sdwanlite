@@ -617,12 +617,19 @@ def provision_via_controller(lab):
 
     keys = {}
     for ns in ("hub", "branch"):
-        priv, _pub, src = gen_x25519()
         key_file = os.path.join(tmp, f"{ns}.wg.key")
-        _write_secret(key_file, base64.b64encode(priv).decode() + "\n")
+        # Product keygen: private key stays on the edge, 0600, no overwrite.
+        out = _product([EDGE_BIN, "wg-keygen", key_file])
+        mode = stat.S_IMODE(os.stat(key_file).st_mode)
+        again = _product([EDGE_BIN, "wg-keygen", key_file], check_rc=False)
+        check(f"wg-keygen {ns}: 0600, public key printed, overwrite refused",
+              mode == 0o600 and len(out.stdout.strip()) == 44
+              and again.returncode != 0,
+              f"mode={oct(mode)} pubkey_len={len(out.stdout.strip())} "
+              f"second_rc={again.returncode}")
         keys[ns] = key_file
-    print(f"X25519 keys generated via {src}; edge key files in 0700 lab "
-          f"temp dir (deleted on cleanup)")
+    lab.state_dirs = {ns: os.path.join(tmp, f"{ns}-state")
+                      for ns in ("hub", "branch")}
 
     # Declare site networks (LAN/MTU/DNS) through the admin CLI.
     for site, lan, mtu, dns in (
@@ -734,29 +741,27 @@ def build_topology(lab):
     # (signed SITE bundle), applied verbatim via genetlink.
     configs = provision_via_controller(lab)
     for ns in ("hub", "branch"):
-        iface = configs[ns]["interface"]
-        lab.ip(ns, "link", "add", "wg0", "type", "wireguard")
-        lab.ip(ns, "addr", "add", iface["Address"], "dev", "wg0")
-        lab.ip(ns, "link", "set", "dev", "wg0", "mtu", iface["MTU"], "up")
-        peers = []
-        for peer_cfg in configs[ns]["peers"]:
-            peer = {
-                "public_key_b64": peer_cfg["PublicKey"],
-                "allowed_ips": [a.strip() for a in
-                                peer_cfg["AllowedIPs"].split(",")],
-                "persistent_keepalive":
-                    int(peer_cfg.get("PersistentKeepalive", "0")),
-            }
-            if peer_cfg.get("Endpoint"):
-                peer["endpoint"] = peer_cfg["Endpoint"]
-            peers.append(peer)
-            for allowed in peer["allowed_ips"]:
-                lab.ip(ns, "route", "add", allowed, "dev", "wg0")
-        lab.wg_set(ns, {
-            "ifname": "wg0", "replace_peers": True,
-            "listen_port": int(iface["ListenPort"]),
-            "private_key_b64": iface["PrivateKey"],
-            "peers": peers})
+        # Product apply-interface builds the real wg0 in this namespace
+        # from the health-checked wg0.conf (netlink + ip, no shell).
+        state = lab.state_dirs[ns]
+        checked = lab.run(ns, [EDGE_BIN, "apply-interface", state, "wg0",
+                               "--check"]).stdout.strip()
+        applied = lab.run(ns, [EDGE_BIN, "apply-interface", state,
+                               "wg0"]).stdout.strip()
+        reapplied = lab.run(ns, [EDGE_BIN, "apply-interface", state,
+                                 "wg0"]).stdout.strip()
+        check(f"apply-interface {ns}: --check + apply + idempotent re-apply",
+              checked.startswith("OK") and applied.startswith("OK")
+              and reapplied.startswith("OK"),
+              f"check={checked[:60]} apply={applied[:60]}")
+        # A foreign WireGuard interface must never be taken over.
+        lab.ip(ns, "link", "add", "wgforeign", "type", "wireguard")
+        foreign = lab.run(ns, [EDGE_BIN, "apply-interface", state,
+                               "wgforeign"], check_rc=False)
+        lab.ip(ns, "link", "del", "wgforeign")
+        check(f"apply-interface {ns}: foreign WireGuard interface refused",
+              foreign.returncode != 0,
+              f"rc={foreign.returncode}")
     branch_peer_cfg = configs["branch"]["peers"][0]
     hub_pub = base64.b64decode(branch_peer_cfg["PublicKey"])
     branch_allowed = [a.strip() for a in

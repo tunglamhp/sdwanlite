@@ -424,3 +424,30 @@ Pilot mạng thật vẫn BLOCK.
 - Chưa chứng minh: tiến trình sổ mặc định/khác máy khi khôi phục, đo
   WAN/LAN thật, trình duyệt thật ngoài hồ sơ TLS giả lập, thiết bị
   thật, pentest độc lập ngoài đội, pilot mạng thật vẫn BLOCK.
+
+## Tự host trước (0.12.0, 2026-12-28, máy vận hành)
+
+- Gói `deploy/selfhost/` (systemd, không dịch vụ ngoài, không tải
+  mạng lúc cài): `scripts/selfhost-check.sh` PASS gồm dàn thử
+  `--stage`, gỡ giữ state/env, systemd-analyze verify unit trỏ cây
+  dàn thử. Unit áp interface chạy root với đúng CAP_NET_ADMIN.
+- `wg-keygen`: sinh khoá tại edge 0600, in khoá công khai 44 ký tự,
+  lần hai bị từ chối không ghi đè — kiểm ở lab-test và lab-netns
+  (hub + branch). `--help` hai binary thoát 0; lệnh sai ở controller
+  thoát 2, không chạy máy chủ.
+- `apply-interface`: lab-netns nay dùng chính lệnh sản phẩm dựng wg0
+  thật hai phía trong namespace cách ly từ `wg0.conf` đã qua
+  health-check (`--check` + áp + áp lại idempotent), thay dựng tay
+  bằng script lab. Kết quả lần chạy tích hợp: PASS 38/38 (trước
+  32/32), failover hội tụ 66 mili-giây, thoại QoS 400,51 → 0,61
+  mili-giây, data-plane-lab 300/300 mất 0% cả hai profile/chiều.
+  Đây là veth trong một máy lab, không phải WAN/thiết bị thật.
+- Test 82/82 (controller 37 + core 36 + edge 9), verify 9/9 PASS
+  (bước 9 gồm selfhost-check + lab đầu-cuối), pentest lab 58/58 +
+  console 29/29, cargo audit 0 lỗ hổng/70 dependency (libc đã có
+  trong lockfile, SBOM giữ 70 package).
+- Dung lượng release+strip: edge 1.472.152/1.560.000 B, controller
+  1.601.936/1.665.000 B, ngân sách không nới.
+- Chưa chứng minh: cài gói trên máy chi nhánh thật, interface trên
+  thiết bị thật, WAN thật, DNS hệ thống tự áp, pentest độc lập ngoài
+  đội, pilot mạng thật vẫn BLOCK.

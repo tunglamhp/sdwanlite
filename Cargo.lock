@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "sdwan-controller"
-version = "0.10.0"
+version = "0.12.0"
 dependencies = [
  "argon2",
  "rcgen",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "sdwan-core"
-version = "0.10.0"
+version = "0.12.0"
 dependencies = [
  "ed25519-dalek",
  "ring",
@@ -375,8 +375,9 @@ dependencies = [
 
 [[package]]
 name = "sdwan-edge"
-version = "0.10.0"
+version = "0.12.0"
 dependencies = [
+ "libc",
  "rcgen",
  "ring",
  "rustls",

@@ -1,0 +1,33 @@
+[Unit]
+ConditionPathExists=/var/lib/sdwanlite/edge/state/wg0.conf
+Description=SDWANLITE edge apply WireGuard interface (self-host lab, one-shot)
+After=network-online.target sdwan-edge-apply.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Áp interface cần CAP_NET_ADMIN nên unit này chạy root nhưng bị khoá
+# chặt: chỉ capability đó, hệ file chỉ đọc trừ thư mục state của edge.
+User=root
+Group=root
+EnvironmentFile=/etc/sdwanlite/edge.env
+ExecStart=/opt/sdwanlite/bin/sdwan-edge apply-interface /var/lib/sdwanlite/edge/state wg0 --verify-bundle ${CONFIG_PUBKEY} ${SITE} ${EDGE} /var/lib/sdwanlite/edge/wg.key
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/sdwanlite/edge/state
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -28,6 +28,46 @@ test "${#PIN}" = 64
 CODE1="$(./target/debug/sdwan-controller issue-code "$STORE" hub edge-1)"
 CODE2="$(./target/debug/sdwan-controller issue-code "$STORE" branch-a edge-2)"
 EDGE="./target/debug/sdwan-edge"
+# --help hai binary: thoát 0, có hướng dẫn tự host, không tác dụng phụ.
+./target/debug/sdwan-controller --help >"$TMP/controller-help.txt"
+grep -q 'issue-code' "$TMP/controller-help.txt"
+$EDGE --help >"$TMP/edge-help.txt"
+grep -q 'wg-keygen' "$TMP/edge-help.txt"
+grep -q 'apply-interface' "$TMP/edge-help.txt"
+# Lệnh gõ sai ở controller phải thoát 2, không lặng lẽ chạy máy chủ.
+if ./target/debug/sdwan-controller lenh-sai >/dev/null 2>&1; then
+  echo "FAIL: controller lệnh sai vẫn thoát 0" >&2; exit 1
+fi
+# wg-keygen: sinh khoá 0600, in khoá công khai, không ghi đè.
+KEYGEN_PUB="$($EDGE wg-keygen "$TMP/keygen.key" 2>/dev/null)"
+test "${#KEYGEN_PUB}" = 44
+test "$(stat -c %a "$TMP/keygen.key")" = 600
+test "$($EDGE wg-pubkey "$TMP/keygen.key")" = "$KEYGEN_PUB"
+if $EDGE wg-keygen "$TMP/keygen.key" >/dev/null 2>&1; then
+  echo "FAIL: wg-keygen ghi đè khoá đã có" >&2; exit 1
+fi
+# apply-interface --check trên cấu hình mẫu: đạt, không chạm mạng;
+# cấu hình chứa lệnh lạ (PostUp) bị từ chối.
+mkdir -p "$TMP/iface-state"
+cat >"$TMP/iface-state/wg0.conf" <<'WGCONF'
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.77.0.2/32
+ListenPort = 51820
+MTU = 1420
+[Peer]
+PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+AllowedIPs = 10.77.0.1/32, 192.168.50.0/24
+Endpoint = 172.16.10.1:51820
+PersistentKeepalive = 25
+WGCONF
+chmod 600 "$TMP/iface-state/wg0.conf"
+$EDGE apply-interface "$TMP/iface-state" wg0 --check >"$TMP/iface-check.txt"
+grep -q 'kiểm tra đạt' "$TMP/iface-check.txt"
+printf 'PostUp = echo hacked\n' >>"$TMP/iface-state/wg0.conf"
+if $EDGE apply-interface "$TMP/iface-state" wg0 --check >/dev/null 2>&1; then
+  echo "FAIL: apply-interface nhận khoá lạ PostUp" >&2; exit 1
+fi
 echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= >"$TMP/wg.key"
 HUBPUB="$($EDGE wg-pubkey "$TMP/wg.key")"
 # Khoá sai không được đốt mã đúng.

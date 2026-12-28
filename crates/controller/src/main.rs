@@ -4622,8 +4622,57 @@ fn run_console(store: &str, addr: &str, use_tls: bool) {
 }
 
 #[allow(deprecated)]
+fn controller_help() -> String {
+    format!(
+        r#"SDWANLITE controller {version} — bộ điều phối tự host (bản lab)
+
+Chạy dịch vụ:
+  sdwan-controller [addr] [store]     kênh điều khiển mTLS cho edge
+                                      (mặc định 127.0.0.1:51822, sổ controller-registry.tsv)
+  sdwan-controller console <store> [addr] [--tls|--http]
+                                      console web đăng nhập/phân quyền
+                                      (mặc định TLS, 127.0.0.1:51823; --http chỉ loopback)
+
+Đăng ký chi nhánh:
+  issue-code <store> <site> <edge>    phát mã đăng ký một lần (24 giờ)
+  set-site-network <store> <site> <lan_cidr> [mtu|-] [dns_csv|-]
+  clear-site-network <store> <site>   xoá mạng LAN đã khai của site
+  list-site-networks <store>          liệt kê mạng LAN đã khai
+  signing-pubkey <store>              in khoá công khai ký cấu hình để ghim ở edge
+  console-fingerprint <store>         in vân tay chứng chỉ console để so khớp
+
+Sao lưu / khôi phục (mật khẩu qua biến môi trường hoặc stdin, không qua dòng lệnh):
+  backup <store> <file>               sao lưu mã hoá một file 0600
+  verify-backup <file>                kiểm tra gói sao lưu
+  restore <store> <file>              khôi phục (dừng controller/console trước)
+
+Quản trị khoá ký / tài khoản (truy cập file máy chủ, có audit):
+  rotate-signing-key <store>          xoay khoá ký cấu hình
+  revoke-signing-key <store>          thu hồi khoá ký hiện tại
+  rollback-signing-key <store>        quay về khoá ký trước
+  purge-previous-signing-key <store>  xoá hẳn khoá ký trước
+  recover-admin <store> <username>    khôi phục admin (mật khẩu qua biến môi trường)
+
+  --help                              hướng dẫn này
+
+Tự host bằng systemd: deploy/selfhost/README.md. Console mặc định chỉ
+nghe loopback; chứng chỉ tự ký phải so khớp vân tay qua kênh tin cậy,
+không đồng nghĩa an toàn khi mở thẳng ra Internet. Bản lab; pilot
+mạng thật cần phê duyệt riêng.
+"#,
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        print!("{}", controller_help());
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("issue-code") {
         // issue-code <store> <site> <edge> — in mã một lần duy nhất ra stdout.
         let (Some(store), Some(site), Some(edge)) = (args.get(2), args.get(3), args.get(4)) else {
@@ -4759,6 +4808,22 @@ fn main() {
         }
         run_console(store, addr, use_tls);
         return;
+    }
+    // Tham số đầu không phải lệnh đã biết thì phải là địa chỉ nghe
+    // dạng host:cổng; lệnh gõ sai không được lặng lẽ khởi động máy chủ.
+    if let Some(first) = args.get(1) {
+        let valid_addr = first.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty()
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+                && host.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':')
+                })
+        });
+        if !valid_addr {
+            eprintln!("lệnh không rõ: {first}. Chạy `sdwan-controller --help` để xem hướng dẫn.");
+            eprint!("{}", controller_help());
+            std::process::exit(2);
+        }
     }
     let addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:51822");
     let store = args

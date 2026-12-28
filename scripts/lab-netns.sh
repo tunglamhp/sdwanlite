@@ -28,6 +28,7 @@ done
 if [ ! -x "$EDGE_BIN" ] || [ ! -x "$CONTROLLER_BIN" ] \
     || [ "$ROOT/crates/core/src/lib.rs" -nt "$EDGE_BIN" ] \
     || [ "$ROOT/crates/edge/src/main.rs" -nt "$EDGE_BIN" ] \
+    || [ "$ROOT/crates/edge/src/selfhost.rs" -nt "$EDGE_BIN" ] \
     || [ "$ROOT/crates/core/src/lib.rs" -nt "$CONTROLLER_BIN" ] \
     || [ "$ROOT/crates/controller/src/main.rs" -nt "$CONTROLLER_BIN" ]; then
     echo "lab-netns: building release sdwan-edge + sdwan-controller (missing or stale)"
