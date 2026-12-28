@@ -1,0 +1,33 @@
+[Unit]
+Description=SDWANLITE console (self-host lab, TLS)
+After=network.target sdwan-controller.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=sdwanlite-ctrl
+Group=sdwanlite-ctrl
+EnvironmentFile=/etc/sdwanlite/controller.env
+ExecStart=/opt/sdwanlite/bin/sdwan-controller console /var/lib/sdwanlite/controller/registry.tsv ${CONSOLE_ADDR} --tls
+Restart=on-failure
+RestartSec=5
+StateDirectory=sdwanlite/controller
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

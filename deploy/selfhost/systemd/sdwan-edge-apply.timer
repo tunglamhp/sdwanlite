@@ -1,0 +1,11 @@
+[Unit]
+Description=SDWANLITE edge apply signed config every 5 minutes (self-host lab)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Unit=sdwan-edge-apply.service
+
+[Install]
+WantedBy=timers.target

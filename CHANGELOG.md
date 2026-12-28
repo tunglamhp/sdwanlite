@@ -3,6 +3,41 @@
 Mọi tuyên bố "đã có" dưới đây chỉ đúng trong phạm vi bằng chứng ghi kèm.
 Số đo là số đo lab, không phải cam kết trên mạng thật.
 
+## [0.12.0] — lab preview (2026-12-28)
+
+Đợt tự host trước, không dịch vụ ngoài: gói systemd cài controller +
+console + edge trên máy người vận hành, đóng ba lỗ hổng cho người
+không chuyên. Vẫn bản lab, pilot mạng thật vẫn BLOCK. (0.11.0 là đợt
+hardening riêng đang chờ soak pilot lab, chưa gộp vào bản này.)
+
+- Gói tự host `deploy/selfhost/`: script cài không tải gì từ mạng,
+  unit systemd hardening (user riêng, ProtectSystem=strict, bỏ
+  capability; riêng unit áp interface chạy root với đúng
+  CAP_NET_ADMIN), env mẫu chỉ loopback/placeholder/địa chỉ tài liệu,
+  dàn thử `--stage` không cần root, gỡ giữ state/env. Kiểm gói:
+  `scripts/selfhost-check.sh` (gồm systemd-analyze verify).
+- `sdwan-edge wg-keygen <file>`: sinh khoá riêng WireGuard tại máy
+  edge từ ngẫu nhiên hệ điều hành, kẹp scalar đúng dạng, ghi 0600
+  ngay từ lúc tạo, không ghi đè khoá đã có, in khoá công khai để
+  đăng ký. Người vận hành không còn tự chế khoá bằng lệnh shell.
+- `--help`/`-h`/`help` cho cả controller và edge: hướng dẫn tiếng
+  Việt theo thứ tự tự host, thoát 0, không tác dụng phụ. Lệnh gõ sai
+  ở controller thoát 2 kèm hướng dẫn thay vì lặng lẽ chạy máy chủ.
+- `sdwan-edge apply-interface <state_dir> [iface] [--check]`: áp
+  `wg0.conf` đã qua health-check lên interface WireGuard thật bằng
+  generic netlink + lệnh `ip` (không shell, không cần công cụ wg).
+  Parse nghiêm ngặt toàn phần trước khi chạm kernel (khoá lạ như
+  PostUp, trùng trường, AllowedIPs chưa chuẩn hoá đều bị từ chối);
+  interface đã có không phải WireGuard thì không chiếm; áp lại cùng
+  cấu hình là idempotent, route cũ của lần áp trước được dọn theo sổ
+  áp dụng; lỗi khi vừa tạo interface thì xoá interface quay về trạng
+  thái trước. DNS trong cấu hình không tự áp vào hệ thống, ghi rõ.
+  Bằng chứng lab cách ly: lab-netns dùng chính `wg-keygen` +
+  `apply-interface` của sản phẩm dựng wg0 hai phía, handshake/ping/
+  LAN/DNS/QoS/failover qua tunnel thật trong namespace.
+- Ngân sách dung lượng giữ nguyên (edge tối đa 1.560.000 B, controller
+  tối đa 1.665.000 B); số đo máy vận hành ở docs/LAB-MEASUREMENTS.md.
+
 ## [0.10.0] — lab preview (2026-12-27)
 
 Đợt hardening lab sau 0.9.0: phát hiện tiến trình bản cũ khi khôi

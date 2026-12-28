@@ -189,6 +189,15 @@ bằng chứng đo được mới sang phase sau.
   JSON/seen/history/dòng SITE/tham số CLI edge, test 74 → 78.
   Chưa: tiến trình sổ mặc định/khác máy khi khôi phục, đo WAN/LAN
   thật, thiết bị thật, pilot BLOCK.
+- [x] Tự host trước, không dịch vụ ngoài (0.12.0, lab, test + verify
+  9/9 + selfhost-check + lab-netns): gói systemd deploy/selfhost cài
+  controller/console/edge không tải mạng, unit hardening + unit
+  interface chỉ CAP_NET_ADMIN; wg-keygen sinh khoá tại edge 0600
+  không ghi đè; --help hai binary + lệnh sai thoát 2; apply-interface
+  áp wg0.conf lên interface WireGuard thật bằng netlink + ip trong
+  lab namespace cách ly (handshake/ping/QoS/failover qua tunnel).
+  Chưa: thiết bị chi nhánh thật, WAN thật, DNS hệ thống tự áp, pilot
+  BLOCK.
 - Phase 5 — Pilot thật qua cổng: chỉ khi Phase 2-4 đạt bằng chứng, áp
   overlay/QoS lên interface thật được chứng minh, pentest đạt và được phê
   duyệt riêng; tiêu chí đo được ở Giai đoạn 3.

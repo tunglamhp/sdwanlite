@@ -14,3 +14,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = { version = "0.17", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
+# Áp interface WireGuard thật qua generic netlink (apply-interface);
+# libc đã có sẵn trong Cargo.lock qua cây dependency hiện tại.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

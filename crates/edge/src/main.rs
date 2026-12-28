@@ -25,7 +25,16 @@
 //!   controller-measured.
 //! - `render-config-file <file> <site> <edge> <pubkey> <wgkey>` — kiểm chữ
 //!   ký + health ngữ nghĩa rồi in cấu hình WireGuard, không đổi trạng thái.
+//! - `wg-keygen <private_key_file>` — sinh khoá riêng WireGuard tại máy
+//!   edge (0600, không ghi đè file đã có), in khoá công khai để đăng ký.
+//! - `apply-interface <state_dir> [iface] [--check]` — áp `wg0.conf` đã
+//!   qua health-check lên interface WireGuard thật của máy (netlink +
+//!   `ip`, không shell); `--check` chỉ kiểm tra, không chạm mạng.
+//! - `--help`/`-h`/`help` — hướng dẫn tiếng Việt, không tác dụng phụ.
 
+mod selfhost;
+
+use selfhost::{apply_interface, edge_help, wg_keygen};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
@@ -62,6 +71,56 @@ fn read_bounded_text(path: &std::path::Path, max: u64) -> std::io::Result<String
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("--help" | "-h" | "help") => {
+            print!("{}", edge_help());
+        }
+        Some("wg-keygen") => {
+            let Some(key_file) = args.get(2) else {
+                eprintln!("dùng: wg-keygen <private_key_file>");
+                std::process::exit(2);
+            };
+            if args.len() != 3 {
+                eprintln!("dùng: wg-keygen <private_key_file>");
+                std::process::exit(2);
+            }
+            wg_keygen(key_file);
+        }
+        Some("apply-interface") => {
+            // apply-interface <state_dir> [iface] [--check]
+            let Some(state) = args.get(2) else {
+                eprintln!("dùng: apply-interface <state_dir> [iface] [--check]");
+                std::process::exit(2);
+            };
+            let mut iface = "wg0";
+            let mut check_only = false;
+            let mut verify = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--check" => check_only = true,
+                    "--verify-bundle" => {
+                        let (Some(pubkey), Some(site), Some(edge), Some(wgkey)) = (
+                            args.get(i + 1),
+                            args.get(i + 2),
+                            args.get(i + 3),
+                            args.get(i + 4),
+                        ) else {
+                            eprintln!("dùng: apply-interface <state_dir> [iface] [--check] [--verify-bundle <config-pubkey> <site> <edge> <wg.key>]");
+                            std::process::exit(2);
+                        };
+                        verify = Some((pubkey.clone(), site.clone(), edge.clone(), wgkey.clone()));
+                        i += 4;
+                    }
+                    other if iface == "wg0" && !other.starts_with('-') => iface = other,
+                    _ => {
+                        eprintln!("dùng: apply-interface <state_dir> [iface] [--check] [--verify-bundle <config-pubkey> <site> <edge> <wg.key>]");
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            apply_interface(state, iface, check_only, verify.as_ref());
+        }
         Some("echo") => echo(args.get(2).map(String::as_str).unwrap_or("0.0.0.0:51821")),
         Some("probe") => {
             let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:51821");
@@ -349,7 +408,8 @@ fn main() {
             health(age, rx, tx);
         }
         _ => {
-            eprintln!("sdwan-edge {} — lệnh: echo <addr> | probe <addr> [count] | simulate | qos-script <iface> <mbit> | classify <udp|tcp> <port> | health <age_s|none> <rx_delta> <tx_delta> | enroll ... | report ... | measure ... | wg-config ... | fetch-config ... | apply-config ... | apply-config-file ... | render-config-file ... | rollback ... | trust-anchor ... | trust-rotate ... | trust-revoke ... | trust-status ...", env!("CARGO_PKG_VERSION"));
+            eprintln!("lệnh không rõ. Chạy `sdwan-edge --help` để xem hướng dẫn.");
+            eprint!("{}", edge_help());
             std::process::exit(2);
         }
     }
@@ -1073,7 +1133,7 @@ fn trust_revoke(state_dir: &str, pubkey_hex: &str) {
 }
 
 /// Khoá độc quyền giao dịch state: áp/rollback đồng thời bị tuần tự hoá.
-fn state_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn state_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -1091,7 +1151,7 @@ fn state_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 /// Phân tích + kiểm chữ ký một gói thô. Đúng một SIGNATURE ngay trước END
 /// ở cuối, không nội dung sau END.
-fn verified_bundle(
+pub(crate) fn verified_bundle(
     lines: &[String],
     site: &str,
     edge: &str,
@@ -1138,7 +1198,7 @@ fn verified_bundle(
 /// không SITE dựng overlay như trước. None = health fail: nơi gọi giữ
 /// nguyên bản đang chạy lẫn wg0.conf (rollback giao dịch).
 /// Chưa phải đo lưu lượng thật. SDWAN_HEALTH_FAIL=1 mô phỏng thất bại.
-fn health_render(cfg: &SignedConfig, wg_private_key_file: &str) -> Option<String> {
+pub(crate) fn health_render(cfg: &SignedConfig, wg_private_key_file: &str) -> Option<String> {
     if std::env::var("SDWAN_HEALTH_FAIL").as_deref() == Ok("1") {
         return None;
     }
