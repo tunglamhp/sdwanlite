@@ -817,6 +817,8 @@ echo "restore blocked while legacy process running lab ok"
 echo hong >"$STORE"
 rm "$STORE.auth.tsv" "$STORE.history.tsv" "$STORE.signing.key"
 echo "rac-khong-duoc-con" >>"$STORE.audit.log"
+echo "rac-prev-khong-duoc-con" >"$STORE.audit.log.1"
+chmod 600 "$STORE.audit.log.1"
 SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup.bin" | grep -q '^OK restored '
 test "$(sha256sum "$STORE" | awk '{print $1}')" = "$REG_SHA_BEFORE"
 test "$(sha256sum "$STORE.auth.tsv" | awk '{print $1}')" = "$AUTH_SHA"
@@ -828,6 +830,18 @@ grep -q 'controller_restore' "$STORE.audit.log"
 if grep -q 'rac-khong-duoc-con' "$STORE.audit.log"; then
   echo "FAIL: audit chưa về bản sao lưu" >&2; exit 1
 fi
+# Gói cũ không có audit-prev: thế hệ xoay cũ trên đĩa bị xoá khi khôi
+# phục, không để lại audit của trạng thái trước khôi phục.
+test ! -e "$STORE.audit.log.1"
+# Thế hệ audit đã xoay vào gói sao lưu và khôi phục lại nguyên vẹn.
+printf '0\tlogin_fail\tadmin\t-\trejected\n' >"$STORE.audit.log.1"
+chmod 600 "$STORE.audit.log.1"
+SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN backup "$STORE" "$TMP/backup2.bin" | grep -q '^OK backup-encrypted '
+rm "$STORE.audit.log.1"
+SDWAN_BACKUP_PASSWORD=LAB-backup-pass-123 $CTRLBIN restore "$STORE" "$TMP/backup2.bin" | grep -q '^OK restored '
+grep -q 'login_fail' "$STORE.audit.log.1"
+test "$(stat -c %a "$STORE.audit.log.1")" = 600
+echo "audit-prev backup/restore lab ok"
 # Sau khôi phục: controller chạy lại, enroll + report còn chạy.
 ./target/debug/sdwan-controller 127.0.0.1:$CTRL_PORT "$STORE" >"$TMP/ctrl5.log" 2>&1 &
 CTRL_PID=$!

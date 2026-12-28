@@ -15,7 +15,12 @@
 //!   băm giả để thời gian phản hồi tương đương).
 //! - Audit log `<store>.audit.log` (0600): đăng nhập thành/bại, tạo tài
 //!   khoản, đổi quyền/mật khẩu, xoá tài khoản, đăng xuất. Không bao giờ ghi
-//!   mật khẩu hay token vào audit log.
+//!   mật khẩu hay token vào audit log. Trần 4 MiB cho file hiện tại và một
+//!   thế hệ xoay `<store>.audit.log.1`: sự kiện đăng nhập bại do kẻ ngoài
+//!   gây ra không làm đầy đĩa vô hạn (tổng trần khoảng 8 MiB).
+//! - Việc băm/kiểm mật khẩu Argon2id ở console bị giới hạn đồng thời
+//!   (`PasswordWorkLimit`): mỗi lần kiểm dùng khoảng 19 MiB, nên trần kết
+//!   nối console không biến thành trần bộ nhớ nhân 32.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -28,6 +33,12 @@ pub const SETUP_TTL_SECS: u64 = 3600;
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 8 * 3600;
 pub const DEFAULT_LOCK_THRESHOLD: u32 = 5;
 pub const DEFAULT_LOCK_SECS: u64 = 300;
+/// Trần một thế hệ audit log; file hiện tại cộng thế hệ xoay `.1` là
+/// toàn bộ audit giữ trên đĩa (khoảng 8 MiB), cũ hơn bị thay khi xoay.
+pub const AUDIT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Số việc Argon2id (băm/kiểm mật khẩu) tối đa chạy đồng thời ở console.
+/// 4 x khoảng 19 MiB bộ nhớ tạm, thay vì 32 kết nối x 19 MiB.
+pub const PASSWORD_WORK_MAX_CONCURRENT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -67,6 +78,11 @@ pub fn accounts_path(store: &str) -> String {
 
 pub fn audit_path(store: &str) -> String {
     format!("{store}.audit.log")
+}
+
+/// Thế hệ audit đã xoay (cũ hơn file hiện tại, tối đa một thế hệ).
+pub fn audit_prev_path(store: &str) -> String {
+    format!("{}.1", audit_path(store))
 }
 
 pub fn now_unix() -> u64 {
@@ -363,24 +379,91 @@ fn open_audit_append(store: &str) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Kiểm tra trước khi thao tác nhạy cảm: audit log phải mở ghi nối được.
-/// Thao tác fail-closed (xoay/thu hồi khoá ký, khôi phục admin) gọi hàm
-/// này TRƯỚC khi thay đổi trạng thái, nên audit không ghi được thì thao
-/// tác bị từ chối thay vì làm xong rồi mới phát hiện mất dấu vết.
+/// Khoá file cho mọi ghi/xoay audit: controller, console và lệnh file máy
+/// chủ ghi cùng một log, xoay log phải nguyên tử với lần ghi kế tiếp để
+/// không mất dòng hay hai tiến trình cùng xoay. Người gọi sao lưu/khôi
+/// phục cũng giữ khoá này khi đọc/ghi cặp audit + audit-prev.
+pub fn audit_lock(store: &str) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(format!("{}.lock", audit_path(store)))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn sync_parent_dir(path: &str) -> std::io::Result<()> {
+    let parent = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Xoay audit hiện tại thành thế hệ `.1` (thay thế hệ cũ). Chỉ gọi khi
+/// đang giữ `audit_lock`. Xoay lỗi (ví dụ `.1` là thư mục) là lỗi thật:
+/// file hiện tại còn nguyên, người gọi fail-closed thay vì ghi tiếp vô
+/// trần hoặc xoá mất dấu vết lặng lẽ.
+fn rotate_audit_locked(store: &str) -> std::io::Result<()> {
+    let path = audit_path(store);
+    let prev = audit_prev_path(store);
+    std::fs::rename(&path, &prev)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o600))?;
+    }
+    sync_parent_dir(&path)
+}
+
+/// Kiểm tra trước khi thao tác nhạy cảm: audit log phải mở ghi nối được,
+/// và nếu đã chạm trần thì xoay được ngay tại bước kiểm tra này. Thao tác
+/// fail-closed (xoay/thu hồi khoá ký, khôi phục admin) gọi hàm này TRƯỚC
+/// khi thay đổi trạng thái, nên audit không ghi/xoay được thì thao tác bị
+/// từ chối thay vì làm xong rồi mới phát hiện mất dấu vết.
 pub fn audit_writable(store: &str) -> std::io::Result<()> {
-    open_audit_append(store).map(|_| ())
+    audit_writable_with_limit(store, AUDIT_MAX_BYTES)
+}
+
+fn audit_writable_with_limit(store: &str, max_bytes: u64) -> std::io::Result<()> {
+    let _lock = audit_lock(store)?;
+    let file = open_audit_append(store)?;
+    if file.metadata()?.len() >= max_bytes {
+        drop(file);
+        rotate_audit_locked(store)?;
+        open_audit_append(store)?;
+    }
+    Ok(())
 }
 
 /// Ghi một dòng audit và báo lỗi thật cho người gọi (fail-closed):
 /// `unix \t sự_kiện \t người_thực_hiện \t đối_tượng \t kết_quả`.
 /// Chỉ nhận tên đăng nhập/sự kiện/kết quả — không có tham số nào cho mật
-/// khẩu hay token, nên không thể ghi nhầm secret vào đây.
+/// khẩu hay token, nên không thể ghi nhầm secret vào đây. Dòng ghi làm
+/// file vượt trần thì xoay trước khi ghi (dưới khoá audit), nên file
+/// hiện tại không bao giờ vượt trần quá một dòng và tổng hai thế hệ bị
+/// chặn khoảng hai lần trần.
 pub fn append_audit_checked(
     store: &str,
     event: &str,
     actor: &str,
     target: &str,
     result: &str,
+) -> std::io::Result<()> {
+    append_audit_with_limit(store, event, actor, target, result, AUDIT_MAX_BYTES)
+}
+
+fn append_audit_with_limit(
+    store: &str,
+    event: &str,
+    actor: &str,
+    target: &str,
+    result: &str,
+    max_bytes: u64,
 ) -> std::io::Result<()> {
     let line = format!(
         "{}\t{}\t{}\t{}\t{}\n",
@@ -390,7 +473,14 @@ pub fn append_audit_checked(
         sanitize_audit_field(target),
         sanitize_audit_field(result)
     );
+    let _lock = audit_lock(store)?;
     let mut file = open_audit_append(store)?;
+    let len = file.metadata()?.len();
+    if len > 0 && len + line.len() as u64 > max_bytes {
+        drop(file);
+        rotate_audit_locked(store)?;
+        file = open_audit_append(store)?;
+    }
     file.write_all(line.as_bytes())?;
     file.sync_all()
 }
@@ -401,6 +491,55 @@ pub fn append_audit_checked(
 pub fn append_audit(store: &str, event: &str, actor: &str, target: &str, result: &str) {
     if let Err(e) = append_audit_checked(store, event, actor, target, result) {
         eprintln!("không ghi được audit log: {e}");
+    }
+}
+
+/// Trần việc mật khẩu Argon2id đồng thời ở console. Không xếp hàng chờ:
+/// đầy trần thì từ chối ngay (429 ở lớp HTTP) để 32 kết nối console
+/// không giữ 32 lần kiểm mật khẩu cùng lúc (mỗi lần khoảng 19 MiB tạm
+/// và CPU tương ứng). Chỗ giữ được nhả khi guard drop, kể cả panic.
+pub struct PasswordWorkLimit {
+    active: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+pub struct PasswordWorkGuard<'a> {
+    limit: &'a PasswordWorkLimit,
+}
+
+impl PasswordWorkLimit {
+    pub fn new(max: usize) -> Self {
+        PasswordWorkLimit {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max: max.max(1),
+        }
+    }
+
+    /// Đặt chỗ một việc mật khẩu; None khi đã đầy trần.
+    pub fn try_acquire(&self) -> Option<PasswordWorkGuard<'_>> {
+        let mut current = self.active.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(PasswordWorkGuard { limit: self }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for PasswordWorkGuard<'_> {
+    fn drop(&mut self) {
+        self.limit
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1031,5 +1170,144 @@ mod tests {
         assert!(
             append_audit_checked(&store, "signing_key_revoke", "server-file", "-", "ok").is_ok()
         );
+    }
+
+    #[test]
+    fn audit_rotation_caps_total_and_keeps_newest() {
+        let store = temp_store("audit-rotate");
+        // Trần nhỏ để kiểm xoay: ghi nhiều dòng, tổng hai thế hệ bị chặn
+        // khoảng hai lần trần và dòng mới nhất luôn ở file hiện tại.
+        for i in 0..40 {
+            append_audit_with_limit(
+                &store,
+                "login_fail",
+                &format!("user-{i}"),
+                "-",
+                "rejected",
+                512,
+            )
+            .unwrap();
+        }
+        let current = std::fs::metadata(audit_path(&store)).unwrap().len();
+        let prev = std::fs::metadata(audit_prev_path(&store)).unwrap().len();
+        assert!(current <= 512, "file hiện tại {current} vượt trần 512");
+        assert!(prev <= 512, "thế hệ xoay {prev} vượt trần 512");
+        let text = std::fs::read_to_string(audit_path(&store)).unwrap();
+        assert!(text.contains("user-39"), "dòng mới nhất phải còn: {text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [audit_path(&store), audit_prev_path(&store)] {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{path}");
+            }
+        }
+        // Xoay không được khi `.1` là thư mục: lỗi thật, file hiện tại
+        // còn nguyên (fail-closed, không ghi tiếp vô trần).
+        std::fs::remove_file(audit_prev_path(&store)).unwrap();
+        std::fs::create_dir_all(audit_prev_path(&store)).unwrap();
+        let before = std::fs::read(audit_path(&store)).unwrap();
+        std::fs::write(audit_path(&store), vec![b'x'; 512]).unwrap();
+        assert!(audit_writable_with_limit(&store, 512).is_err());
+        assert!(
+            append_audit_with_limit(&store, "login_fail", "user-x", "-", "rejected", 512).is_err()
+        );
+        assert_eq!(
+            std::fs::metadata(audit_path(&store)).unwrap().len(),
+            512,
+            "xoay lỗi không được cắt file hiện tại"
+        );
+        let _ = before;
+        std::fs::remove_dir_all(audit_prev_path(&store)).unwrap();
+        assert!(audit_writable_with_limit(&store, 512).is_ok());
+        assert_eq!(
+            std::fs::metadata(audit_prev_path(&store)).unwrap().len(),
+            512
+        );
+    }
+
+    #[test]
+    fn audit_concurrent_appends_lose_no_lines_under_rotation() {
+        let store = temp_store("audit-concurrent");
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    append_audit_with_limit(
+                        &store,
+                        "login_fail",
+                        &format!("t{t}-u{i}"),
+                        "-",
+                        "rejected",
+                        4096,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // Mọi dòng còn lại (hai thế hệ) đều nguyên vẹn 5 trường; xoay chỉ
+        // bỏ thế hệ cũ nhất khi vượt trần, không xé dòng đang ghi.
+        let mut lines = 0;
+        for path in [audit_prev_path(&store), audit_path(&store)] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                assert_eq!(line.split('\t').count(), 5, "dòng audit xé: {line}");
+                lines += 1;
+            }
+        }
+        assert!(lines > 0 && lines <= 200, "số dòng còn lại: {lines}");
+    }
+
+    #[test]
+    fn password_work_limit_caps_and_releases() {
+        let limit = PasswordWorkLimit::new(2);
+        let first = limit.try_acquire().expect("chỗ 1");
+        let second = limit.try_acquire().expect("chỗ 2");
+        assert!(limit.try_acquire().is_none(), "vượt trần phải từ chối");
+        drop(first);
+        let third = limit.try_acquire().expect("nhả chỗ rồi lấy lại được");
+        drop(second);
+        drop(third);
+        assert!(limit.try_acquire().is_some());
+    }
+
+    #[test]
+    fn cookie_value_fuzz_never_panic_and_stays_bounded() {
+        let seed = "a=1; sdwan_session=abc123; b=2";
+        let mut state: u64 = 0xc001_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..4000 {
+            let mut bytes = seed.as_bytes().to_vec();
+            for _ in 0..(next() % 5) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 3 {
+                    0 => bytes[i] = b'!' + (next() % 90) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    _ => bytes.insert(i, b';'),
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(value) = cookie_value(Some(&text), SESSION_COOKIE) {
+                assert!(!value.is_empty());
+                assert!(!value.contains(';'), "giá trị cookie chứa ;: {value}");
+                assert!(value.len() <= text.len());
+            }
+            let _ = valid_username(&text);
+            let _ = valid_password(&text);
+        }
     }
 }

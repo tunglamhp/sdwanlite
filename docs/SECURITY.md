@@ -51,11 +51,18 @@
   phiên; đổi/đặt lại mật khẩu
   huỷ mọi phiên của tài khoản đó. Mọi thao tác ghi yêu cầu CSRF token qua
   header, kèm kiểm tra Origin cùng Host và thân JSON.
+- Trần việc mật khẩu: băm/kiểm Argon2id ở console tối đa 4 việc đồng
+  thời (mỗi việc khoảng 19 MiB tạm), vượt trần trả 429 `busy` ngay
+  không xếp hàng và không tính vào khoá dò mật khẩu; 32 kết nối
+  console không còn giữ được 32 lần kiểm mật khẩu cùng lúc.
 - Chống dò mật khẩu: khoá tạm theo tên đăng nhập + địa chỉ nguồn sau 5 lần
   sai (mặc định khoá 300 giây; lab rút ngắn bằng biến môi trường), lỗi đăng
   nhập dùng chung một câu và tài khoản không tồn tại vẫn kiểm tra với băm
   giả để không lộ tài khoản có tồn tại hay không.
-- Audit log `<store>.audit.log` quyền 0600: đăng nhập thành/bại/bị khoá,
+- Audit log `<store>.audit.log` quyền 0600, trần 4 MiB và một thế hệ
+  xoay `<store>.audit.log.1` 0600 (tổng khoảng 8 MiB, ghi/xoay dưới
+  khoá file audit; xoay lỗi là fail-closed ở bước kiểm tra trước thao
+  tác nhạy cảm): đăng nhập thành/bại/bị khoá,
   thiết lập admin đầu tiên, tạo tài khoản, đổi quyền, đổi/đặt lại mật khẩu,
   xoá tài khoản, đăng xuất, đăng ký/đổi danh tính edge, xoay/thu hồi/
   rollback khoá ký, khôi phục admin. Không ghi mật khẩu hay token vào
@@ -148,7 +155,10 @@
   ngoài file trạng thái của store), kiểm ngữ nghĩa trước khi chạm đĩa,
   ghi nguyên tử + kiểm chứng sau + rollback về ảnh chụp khi lỗi, audit
   `controller_backup`/`controller_restore`, log không chứa secret.
-  Trần gói 16 MiB (mỗi thành phần 8 MiB). Seen/lịch sử hỏng bị loại
+  Trần gói 16 MiB (mỗi thành phần 8 MiB). Thế hệ audit đã xoay là
+  thành phần `audit-prev` trong gói; gói cũ thiếu thành phần này
+  khôi phục sẽ xoá `.1` trên đĩa, gói có `audit-prev` bị bản cũ từ
+  chối fail-closed. Quy trình vận hành/rollback: docs/OPERATIONS.md. Seen/lịch sử hỏng bị loại
   khỏi gói kèm cảnh báo; sổ/tài khoản/khoá hỏng chặn sao lưu.
 - Khôi phục khi đang chạy (0.9.0): controller/console giữ khoá chia sẻ
   flock `<store>.<vai>.running.lock` 0600 suốt đời tiến trình, lấy

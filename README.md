@@ -5,11 +5,11 @@
 <h1 align="center">SDWANLITE</h1>
 
 <p align="center">
-  <strong>Phiên bản 0.10.0 — lab preview</strong><br>
+  <strong>Phiên bản 0.11.0 — lab preview</strong><br>
   Chi nhánh luôn thông suốt, kể cả khi một đường truyền gặp sự cố.
 </p>
 
-> **Trạng thái thật:** 0.10.0 là bản xem trước trong phòng lab. Mọi số đo dưới
+> **Trạng thái thật:** 0.11.0 là bản xem trước trong phòng lab. Mọi số đo dưới
 > đây đều là số đo lab có ghi rõ điều kiện, chưa chạy pilot trên mạng chi
 > nhánh thật và chưa phải cam kết chất lượng ngoài thực tế.
 
@@ -153,7 +153,7 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
 
 ## Lộ trình ngắn
 
-1. **Đã có trong lab (0.10.0):** đo và chọn đường chống dao động, controller
+1. **Đã có trong lab (0.11.0):** đo và chọn đường chống dao động, controller
    TLS/mTLS + mã một lần, cấu hình ký số + rollback + xoay/thu hồi khoá,
    mạng site (LAN/MTU/DNS) trong gói ký số với health-check ngữ nghĩa và
    `wg0.conf` do edge sinh, console TLS tích hợp đăng nhập/phân quyền
@@ -166,7 +166,10 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    khôi phục controller một file có manifest checksum + kiểm chứng
    trước/sau + rollback khi lỗi + từ chối khôi phục khi tiến trình
    đang chạy (kể cả tiến trình bản cũ cùng sổ qua quét dòng lệnh),
-   hồ sơ TLS trình duyệt cũ bắt tay fail-closed không hạ cấp, đo độc
+   hồ sơ TLS trình duyệt cũ bắt tay fail-closed không hạ cấp, audit
+   log trần 4 MiB + một thế hệ xoay vào cả gói sao lưu, trần 4 việc
+   kiểm mật khẩu Argon2id đồng thời ở console (429 busy khi đầy),
+   tài liệu vận hành rollback docs/OPERATIONS.md, đo độc
    lập từ controller qua echo xác thực mTLS tách nhãn nguồn đo + đo
    đường dữ liệu lab data-plane-lab payload 152/1200 byte qua overlay
    WireGuard trong namespace cách ly, fuzz parser xác định theo hạt
@@ -188,6 +191,7 @@ kiểm chứng tự động trong `scripts/lab-test.sh` (chạy ở bước cu�
    kiểm thử bảo mật (pentest) theo Rules of Engagement đạt. Pilot hiện
    vẫn bị chặn (BLOCK) chờ các điều kiện đó.
 
+Vận hành và rollback: [docs/OPERATIONS.md](docs/OPERATIONS.md).
 Chi tiết kèm bằng chứng từng mục: [docs/ROADMAP.md](docs/ROADMAP.md).
 Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).
 
@@ -197,4 +201,4 @@ Lịch sử phiên bản: [CHANGELOG.md](CHANGELOG.md).
 - `crates/edge` — agent tại chi nhánh: đo đường, đăng ký, áp gói ký và sinh cấu hình WireGuard site-to-site
 - `crates/controller` — bộ điều phối trung tâm và console lab có đăng nhập
 - `assets/` — logo và favicon tự vẽ
-- `docs/` — kiến trúc, số đo lab, lộ trình, bảo mật
+- `docs/` — kiến trúc, số đo lab, lộ trình, bảo mật, vận hành/rollback

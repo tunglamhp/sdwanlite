@@ -424,3 +424,32 @@ Pilot mạng thật vẫn BLOCK.
 - Chưa chứng minh: tiến trình sổ mặc định/khác máy khi khôi phục, đo
   WAN/LAN thật, trình duyệt thật ngoài hồ sơ TLS giả lập, thiết bị
   thật, pentest độc lập ngoài đội, pilot mạng thật vẫn BLOCK.
+
+## Hardening lab sau 0.10.0 (0.11.0, 2026-12-27, máy này)
+
+- Audit log trần 4 MiB + một thế hệ xoay `.1` dưới khoá file audit:
+  test xoay/trần/quyền 0600, ghi đồng thời 8 luồng không xé dòng,
+  xoay lỗi fail-closed giữ nguyên file hiện tại; pentest lab audit
+  chạm trần hai lần tổng hai thế hệ vẫn bị chặn khoảng 8 MiB;
+  lab-test thế hệ xoay vào gói sao lưu (`audit-prev`) khôi phục
+  nguyên vẹn và gói cũ không có thành phần này xoá `.1` trên đĩa.
+- Trần việc mật khẩu console: tối đa 4 việc Argon2id đồng thời,
+  vượt trần 429 `busy` không xếp hàng; test dispatch đầy trần rồi
+  nhả chỗ, pentest lab lũ 12 đăng nhập song song không 500 và đăng
+  nhập đúng còn chạy sau lũ.
+- Fuzz parser mở rộng xác định theo hạt giống: sổ đăng ký
+  controller, cookie phiên, CIDR, hex, sổ neo tin cậy, base64 khoá
+  WireGuard; hex/base64 siết dạng chuẩn duy nhất.
+- Tài liệu vận hành rollback docs/OPERATIONS.md.
+- Test: 87/87 (controller 44 + core 37 + edge 6), verify 9/9 PASS
+  (gồm lab đầu-cuối audit-prev), pentest lab hệ thống
+  63/63 + console 29/29. Lab network namespace
+  không chạy lại đợt này (không đổi đường dữ liệu/cấu hình mạng);
+  số đo data-plane-lab của 0.10.0 giữ nguyên giá trị lịch sử.
+- Dung lượng release+strip: edge 1.388.688 B (ngân sách
+  1.560.000 B), controller 1.604.376 B (ngân sách 1.665.000 B),
+  ngân sách không nới. Số đo trên máy này; máy khác/CI có thể lệch
+  ít byte theo toolchain.
+- Chưa chứng minh: giữ audit dài hơn hai thế hệ trên đĩa, đo
+  WAN/LAN thật, thiết bị thật, pentest độc lập ngoài đội, pilot
+  mạng thật vẫn BLOCK.

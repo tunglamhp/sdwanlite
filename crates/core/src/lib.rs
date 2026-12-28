@@ -2334,8 +2334,16 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Giải mã hex dạng chuẩn duy nhất: chữ thường, độ dài chẵn. Dạng hoa
+/// hoặc dấu `+` mà `u8::from_str_radix` vẫn nhận bị từ chối, khớp với
+/// mọi nơi sinh hex trong hệ thống (vân tay, khoá ký, muối/nonce sao
+/// lưu) để một giá trị không có hai cách viết.
 pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    if !text.len().is_multiple_of(2)
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     (0..text.len())
@@ -2824,5 +2832,65 @@ mod site_integration_tests {
         assert!(cfg.verify(&signing_public_key_hex(&seed), &sig));
         let forged = bundle(&["SITE hub 192.168.50.0/24 - -", "SITE branch 10.0.0.0/8 - -"]);
         assert!(!forged.verify(&signing_public_key_hex(&seed), &sig));
+    }
+}
+
+#[cfg(test)]
+mod parser_fuzz_expanded_tests {
+    use super::*;
+
+    /// Fuzz xác định cho các parser còn lại của core: CIDR, hex và sổ
+    /// neo tin cậy. Bất biến: không panic; nhận được thì dạng chuẩn
+    /// khứ hồi (render/encode lại parse ra cùng giá trị).
+    #[test]
+    fn cidr_hex_anchor_fuzz_mutations_stay_canonical() {
+        let anchor_key = signing_public_key_hex(&[3u8; 32]);
+        let seeds: Vec<String> = vec![
+            "192.168.60.0/24".to_string(),
+            "10.77.0.0/16".to_string(),
+            anchor_key.clone(),
+            format!("{anchor_key}\tactive\n"),
+        ];
+        assert!(Cidr::parse(&seeds[0]).is_some());
+        assert_eq!(hex_decode(&seeds[2]).map(|v| v.len()), Some(32));
+        assert!(TrustAnchor::parse(&seeds[3]).is_some());
+        // Dạng không chuẩn bị từ chối rõ, không chỉ qua fuzz.
+        assert!(hex_decode(&anchor_key.to_uppercase()).is_none());
+        assert!(hex_decode("+f").is_none());
+        assert!(hex_decode("abc").is_none());
+        let mut state: u64 = 0x51d7_2026_1227;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for _ in 0..6000 {
+            let seed = &seeds[(next() as usize) % seeds.len()];
+            let mut bytes = seed.clone().into_bytes();
+            for _ in 0..(next() % 5) {
+                if bytes.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % bytes.len();
+                match next() % 3 {
+                    0 => bytes[i] = b'!' + (next() % 90) as u8,
+                    1 => {
+                        bytes.remove(i);
+                    }
+                    _ => bytes.insert(i, b'/'),
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(cidr) = Cidr::parse(&text) {
+                assert_eq!(Cidr::parse(&cidr.to_string()), Some(cidr));
+            }
+            if let Some(raw) = hex_decode(&text) {
+                assert_eq!(hex_encode(&raw), text.as_ref());
+            }
+            if let Some(anchor) = TrustAnchor::parse(&text) {
+                assert_eq!(TrustAnchor::parse(&anchor.render()), Some(anchor));
+            }
+        }
     }
 }
